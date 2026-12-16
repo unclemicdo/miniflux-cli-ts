@@ -54,6 +54,26 @@ function truncate(s: string, n: number): string {
   return chars.length > n ? chars.slice(0, n).join("") : s;
 }
 
+const FEED_CAMEL_KEYS: Record<string, string> = {
+  categoryId: "category_id",
+  userAgent: "user_agent",
+  proxyUrl: "proxy_url",
+  fetchViaProxy: "fetch_via_proxy",
+  allowSelfSignedCertificates: "allow_self_signed_certificates",
+  disableHttp2: "disable_http2",
+  ignoreHttpCache: "ignore_http_cache",
+  noMediaPlayer: "no_media_player",
+  hideGlobally: "hide_globally",
+  ignoreEntryUpdates: "ignore_entry_updates",
+  scraperRules: "scraper_rules",
+  rewriteRules: "rewrite_rules",
+  urlrewriteRules: "urlrewrite_rules",
+  blocklistRules: "blocklist_rules",
+  keeplistRules: "keeplist_rules",
+  blockFilterEntryRules: "block_filter_entry_rules",
+  keepFilterEntryRules: "keep_filter_entry_rules",
+};
+
 export class MinifluxClient {
   readonly config: MinifluxClientConfig;
   readonly headers: Record<string, string>;
@@ -213,16 +233,15 @@ export class MinifluxClient {
 
   createFeed(
     feedUrl: string,
-    opts?: {
-      categoryId?: number | null;
-      crawler?: boolean;
-      userAgent?: string | null;
-    },
+    fields?: Record<string, unknown> | null,
   ): Promise<Record<string, unknown>> {
     const data: Record<string, unknown> = { feed_url: feedUrl };
-    if (opts?.categoryId) data["category_id"] = opts.categoryId;
-    if (opts?.crawler !== undefined) data["crawler"] = opts.crawler;
-    if (opts?.userAgent !== undefined) data["user_agent"] = opts.userAgent;
+    if (fields) {
+      for (const [key, value] of Object.entries(fields)) {
+        if (value === undefined) continue;
+        data[FEED_CAMEL_KEYS[key] ?? key] = value;
+      }
+    }
     return this.request({
       method: "POST",
       endpoint: "/v1/feeds",
@@ -275,6 +294,27 @@ export class MinifluxClient {
       method: "GET",
       endpoint: `/v1/categories/${id}/feeds`,
     }) as Promise<unknown[]>;
+  }
+
+  getCategoryEntry(
+    categoryId: number,
+    entryId: number,
+  ): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/categories/${categoryId}/entries/${entryId}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  importFeedEntry(
+    feedId: number,
+    fields: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "POST",
+      endpoint: `/v1/feeds/${feedId}/entries/import`,
+      json: fields,
+    }) as Promise<Record<string, unknown>>;
   }
 
   // ========== Entries ==========
@@ -349,34 +389,34 @@ export class MinifluxClient {
     }) as Promise<Record<string, unknown>>;
   }
 
-  getEntryIds(filters: {
-    status?: string | null;
-    starred?: boolean | null;
-    offset?: number | null;
-    limit?: number | null;
-  }): Promise<Record<string, unknown>> {
-    const params: Record<string, unknown> = {};
-    if (filters.status != null) params["status"] = filters.status;
-    if (filters.starred != null) {
-      params["starred"] = filters.starred ? "true" : "false";
-    }
-    if (filters.offset != null) params["offset"] = filters.offset;
-    if (filters.limit != null) params["limit"] = filters.limit;
+  getEntryIds(
+    filters: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
     return this.request({
       method: "GET",
       endpoint: "/v1/entries/ids",
-      params,
+      params: filters,
     }) as Promise<Record<string, unknown>>;
   }
 
   updateEntries(
     entryIds: number[],
-    status: string,
+    changes: string | { status?: string | null; starred?: boolean | null },
   ): Promise<Record<string, unknown>> {
+    const data: Record<string, unknown> = { entry_ids: entryIds };
+    if (typeof changes === "string") {
+      data["status"] = changes;
+    } else {
+      if (changes.status != null) data["status"] = changes.status;
+      if (changes.starred != null) data["starred"] = changes.starred;
+    }
+    if (data["status"] === undefined && data["starred"] === undefined) {
+      throw new Error("Nothing to update: pass status and/or starred");
+    }
     return this.request({
       method: "PUT",
       endpoint: "/v1/entries",
-      json: { entry_ids: entryIds, status },
+      json: data,
     }) as Promise<Record<string, unknown>>;
   }
 
@@ -387,11 +427,14 @@ export class MinifluxClient {
     }) as Promise<Record<string, unknown>>;
   }
 
-  fetchEntryContent(id: number): Promise<Record<string, unknown>> {
+  fetchEntryContent(
+    id: number,
+    updateContent = false,
+  ): Promise<Record<string, unknown>> {
     return this.request({
       method: "GET",
       endpoint: `/v1/entries/${id}/fetch-content`,
-      params: { update_content: "false" },
+      params: { update_content: updateContent ? "true" : "false" },
     }) as Promise<Record<string, unknown>>;
   }
 
@@ -402,28 +445,56 @@ export class MinifluxClient {
     }) as Promise<Record<string, unknown>>;
   }
 
-  // ========== Categories ==========
-
-  getCategories(): Promise<unknown[]> {
-    return this.request({
-      method: "GET",
-      endpoint: "/v1/categories",
-    }) as Promise<unknown[]>;
-  }
-
-  createCategory(title: string): Promise<Record<string, unknown>> {
+  shareEntry(id: number): Promise<Record<string, unknown>> {
     return this.request({
       method: "POST",
-      endpoint: "/v1/categories",
-      json: { title },
+      endpoint: `/v1/entries/${id}/share`,
     }) as Promise<Record<string, unknown>>;
   }
 
-  updateCategory(id: number, title: string): Promise<Record<string, unknown>> {
+  unshareEntry(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "DELETE",
+      endpoint: `/v1/entries/${id}/share`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== Categories ==========
+
+  getCategories(opts?: { counts?: boolean }): Promise<unknown[]> {
+    return this.request({
+      method: "GET",
+      endpoint: "/v1/categories",
+      params: opts?.counts ? { counts: "true" } : null,
+    }) as Promise<unknown[]>;
+  }
+
+  createCategory(
+    title: string,
+    opts?: { hideGlobally?: boolean } | Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const data: Record<string, unknown> = { title };
+    if (opts && "hideGlobally" in opts && opts.hideGlobally !== undefined) {
+      data["hide_globally"] = opts.hideGlobally;
+    } else if (opts && "hide_globally" in opts && opts.hide_globally !== undefined) {
+      data["hide_globally"] = opts.hide_globally;
+    }
+    return this.request({
+      method: "POST",
+      endpoint: "/v1/categories",
+      json: data,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  updateCategory(
+    id: number,
+    fields: string | Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const json = typeof fields === "string" ? { title: fields } : fields;
     return this.request({
       method: "PUT",
       endpoint: `/v1/categories/${id}`,
-      json: { title },
+      json,
     }) as Promise<Record<string, unknown>>;
   }
 
@@ -468,11 +539,21 @@ export class MinifluxClient {
     username: string,
     password: string,
     isAdmin = false,
+    opts?: { googleId?: string; openidConnectId?: string },
   ): Promise<Record<string, unknown>> {
+    const data: Record<string, unknown> = {
+      username,
+      password,
+      is_admin: isAdmin,
+    };
+    if (opts?.googleId !== undefined) data["google_id"] = opts.googleId;
+    if (opts?.openidConnectId !== undefined) {
+      data["openid_connect_id"] = opts.openidConnectId;
+    }
     return this.request({
       method: "POST",
       endpoint: "/v1/users",
-      json: { username, password, is_admin: isAdmin },
+      json: data,
     }) as Promise<Record<string, unknown>>;
   }
 
@@ -555,11 +636,20 @@ export class MinifluxClient {
 
   // ========== Discover ==========
 
-  discover(url: string): Promise<unknown[]> {
+  discover(
+    url: string,
+    fields?: Record<string, unknown> | null,
+  ): Promise<unknown[]> {
+    const data: Record<string, unknown> = { url };
+    if (fields) {
+      for (const [key, value] of Object.entries(fields)) {
+        if (value !== undefined) data[FEED_CAMEL_KEYS[key] ?? key] = value;
+      }
+    }
     return this.request({
       method: "POST",
       endpoint: "/v1/discover",
-      json: { url },
+      json: data,
     }) as Promise<unknown[]>;
   }
 
