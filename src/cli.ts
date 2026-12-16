@@ -53,7 +53,7 @@ function choiceParser(choices: string[]): (value: string) => string {
 }
 
 function collectStatus(value: string, previous: string[]): string[] {
-  previous.push(choiceParser(["read", "unread", "removed"])(value));
+  previous.push(choiceParser(["read", "unread"])(value));
   return previous;
 }
 
@@ -494,9 +494,9 @@ export async function runCli(argv: string[]): Promise<number> {
 
   entries
     .command("mark")
-    .description("Mark entries as read/unread/removed.")
+    .description("Mark entries as read/unread.")
     .argument("<entry_ids...>", "Entry IDs.")
-    .requiredOption("--status <status>", "New status.", choiceParser(["read", "unread", "removed"]))
+    .requiredOption("--status <status>", "New status.", choiceParser(["read", "unread"]))
     .action(async (rawEntryIds: string[], opts: { status: string }) => {
       const entryIds = rawEntryIds.map((value) => {
         if (!/^-?\d+$/.test(value)) {
