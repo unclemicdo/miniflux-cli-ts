@@ -1,11 +1,16 @@
 /** Miniflux REST API client wrapper. */
 
+import { setTimeout as delay } from "node:timers/promises";
 import { REDACTED } from "./redact.js";
 import { MinifluxAPIError } from "./errors.js";
 
 export interface MinifluxClientConfig {
   url: string;
   apiKey: string;
+  username?: string;
+  password?: string;
+  timeoutMs?: number;
+  retries?: number;
 }
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -79,12 +84,30 @@ export class MinifluxClient {
   readonly headers: Record<string, string>;
   readonly baseUrl: string;
   private readonly fetchImpl: FetchLike;
+  private readonly redactValues: string[];
 
   constructor(config: MinifluxClientConfig, opts?: { fetch?: FetchLike }) {
     this.config = config;
-    this.headers = { "X-Auth-Token": config.apiKey };
+    this.headers = {};
+    if (config.apiKey) {
+      this.headers["X-Auth-Token"] = config.apiKey;
+    } else if (config.username && config.password) {
+      this.headers["Authorization"] =
+        `Basic ${Buffer.from(`${config.username}:${config.password}`).toString("base64")}`;
+    }
     this.baseUrl = config.url;
     this.fetchImpl = opts?.fetch ?? ((input, init) => fetch(input, init));
+    this.redactValues = [config.apiKey, config.password].filter(
+      (value): value is string => Boolean(value),
+    );
+  }
+
+  private redact(text: string): string {
+    let result = text;
+    for (const secret of this.redactValues) {
+      result = result.split(secret).join(REDACTED);
+    }
+    return result;
   }
 
   private async requestRaw(opts: RequestOptions): Promise<Response> {
@@ -95,7 +118,6 @@ export class MinifluxClient {
       method: opts.method,
       headers,
       redirect: "manual",
-      signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
     };
     if (opts.json !== undefined) {
       init.body = JSON.stringify(opts.json);
@@ -105,56 +127,74 @@ export class MinifluxClient {
       if (opts.contentType) headers["Content-Type"] = opts.contentType;
     }
 
-    let res: Response;
-    try {
-      res = await this.fetchImpl(url, init);
-    } catch (e) {
-      if (
-        e instanceof Error &&
-        (e.name === "TimeoutError" || e.name === "AbortError")
-      ) {
-        const seconds = Math.round(
-          (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000,
-        );
-        throw new Error(
-          `Miniflux API request timed out after ${seconds} seconds`,
-        );
-      }
-      throw e;
-    }
+    const timeoutMs = opts.timeoutMs ?? this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const maxAttempts =
+      opts.method === "GET" ? 1 + Math.max(0, this.config.retries ?? 0) : 1;
 
-    if (res.status >= 300 && res.status < 400) {
-      throw new MinifluxAPIError(
-        "Miniflux API redirect refused; configure the final server URL",
-      );
-    }
-
-    if (res.status >= 400) {
-      const text = await res.text();
-      let msg: string;
+    for (let attempt = 1; ; attempt++) {
+      const canRetry = attempt < maxAttempts;
+      let res: Response;
       try {
-        const parsed = JSON.parse(text) as Record<string, unknown> | null;
-        if (
-          parsed !== null &&
-          typeof parsed === "object" &&
-          "error_message" in parsed
-        ) {
-          msg = String(parsed.error_message);
-        } else {
-          msg = text;
+        res = await this.fetchImpl(url, {
+          ...init,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (e) {
+        if (canRetry) {
+          await delay(Math.min(1000, 100 * 2 ** (attempt - 1)));
+          continue;
         }
-      } catch {
-        msg = text || `HTTP ${res.status}`;
+        if (
+          e instanceof Error &&
+          (e.name === "TimeoutError" || e.name === "AbortError")
+        ) {
+          throw new Error(
+            `Miniflux API request timed out after ${timeoutMs / 1000} seconds`,
+          );
+        }
+        throw e;
       }
-      if (this.config.apiKey) {
-        msg = msg.split(this.config.apiKey).join(REDACTED);
-      }
-      throw new MinifluxAPIError(
-        `Miniflux API HTTP ${res.status}: ${truncate(msg, 300)}`,
-      );
-    }
 
-    return res;
+      const retryableStatus =
+        res.status === 408 ||
+        res.status === 429 ||
+        (res.status >= 500 && res.status <= 599);
+      if (canRetry && retryableStatus) {
+        await res.arrayBuffer().catch(() => {});
+        await delay(Math.min(1000, 100 * 2 ** (attempt - 1)));
+        continue;
+      }
+
+      if (res.status >= 300 && res.status < 400) {
+        throw new MinifluxAPIError(
+          "Miniflux API redirect refused; configure the final server URL",
+        );
+      }
+
+      if (res.status >= 400) {
+        const text = await res.text();
+        let msg: string;
+        try {
+          const parsed = JSON.parse(text) as Record<string, unknown> | null;
+          if (
+            parsed !== null &&
+            typeof parsed === "object" &&
+            "error_message" in parsed
+          ) {
+            msg = String(parsed.error_message);
+          } else {
+            msg = text;
+          }
+        } catch {
+          msg = text || `HTTP ${res.status}`;
+        }
+        throw new MinifluxAPIError(
+          `Miniflux API HTTP ${res.status}: ${truncate(this.redact(msg), 300)}`,
+        );
+      }
+
+      return res;
+    }
   }
 
   private async request(opts: RequestOptions): Promise<unknown> {
@@ -162,7 +202,13 @@ export class MinifluxClient {
     if (res.status === 204) return { status: "success" };
     const text = await res.text();
     if (!text) return {};
-    return JSON.parse(text) as unknown;
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      throw new MinifluxAPIError(
+        `Miniflux API returned invalid JSON (HTTP ${res.status}): ${truncate(this.redact(text), 300)}`,
+      );
+    }
   }
 
   // ========== Health & Version ==========
@@ -173,7 +219,7 @@ export class MinifluxClient {
         method: "GET",
         headers: {},
         redirect: "manual",
-        signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+        signal: AbortSignal.timeout(this.config.timeoutMs ?? HEALTH_TIMEOUT_MS),
       });
       if (res.status !== 200) return false;
       const text = await res.text();
