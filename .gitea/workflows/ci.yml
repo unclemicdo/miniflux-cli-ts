@@ -25,6 +25,15 @@ jobs:
       - name: Smoke test CLI help
         run: node dist/bin.js --help
 
+      - name: Package and install smoke test
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          npm pack --pack-destination "$tmp" >/dev/null
+          npm install --prefix "$tmp/prefix" "$tmp"/miniflux-cli-*.tgz >/dev/null
+          "$tmp/prefix/node_modules/.bin/miniflux-cli" --help >/dev/null
+          "$tmp/prefix/node_modules/.bin/miniflux-cli" --version
+
       - name: Local Miniflux read-only smoke test
         env:
           MINIFLUX_URL: ${{ secrets.MINIFLUX_URL }}

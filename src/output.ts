@@ -20,6 +20,10 @@ function writeLine(s: string): void {
   process.stdout.write(`${s}\n`);
 }
 
+function writePrompt(s: string): void {
+  process.stderr.write(s);
+}
+
 export function emit(data: unknown, opts: EmitOptions = {}): void {
   const redacted = redactSecrets(data);
   if (opts.json) {
@@ -184,7 +188,7 @@ async function readLine(): Promise<string> {
 }
 
 export async function confirmOrAbort(question: string): Promise<void> {
-  write(`${question} [y/N]: `);
+  writePrompt(`${question} [y/N]: `);
   let answer = "";
   try {
     answer = (await readLine()).trim().toLowerCase();
@@ -198,14 +202,14 @@ export async function confirmOrAbort(question: string): Promise<void> {
 
 function promptHiddenTTY(question: string): Promise<string> {
   const stdin = process.stdin;
-  const stdout = process.stdout;
+  const output = process.stderr;
   let resolvePromise!: (value: string) => void;
   let rejectPromise!: (reason: unknown) => void;
   const promise = new Promise<string>((res, rej) => {
     resolvePromise = res;
     rejectPromise = rej;
   });
-  stdout.write(`${question}: `);
+  output.write(`${question}: `);
   const wasRaw = stdin.isRaw === true;
   stdin.setRawMode(true);
   stdin.resume();
@@ -221,7 +225,7 @@ function promptHiddenTTY(question: string): Promise<string> {
     stdin.removeListener("data", onData);
     stdin.removeListener("error", onError);
     restore();
-    stdout.write("\n");
+    output.write("\n");
   };
 
   const onData = (chunk: Buffer): void => {
@@ -239,12 +243,12 @@ function promptHiddenTTY(question: string): Promise<string> {
         const chars = [...value];
         if (chars.length > 0) {
           value = chars.slice(0, -1).join("");
-          stdout.write("\b \b");
+          output.write("\b \b");
         }
         continue;
       }
       value += ch;
-      stdout.write("*");
+      output.write("*");
     }
     if (done) {
       cleanup();
@@ -266,6 +270,6 @@ export async function promptHidden(question: string): Promise<string> {
   if (process.stdin.isTTY) {
     return promptHiddenTTY(question);
   }
-  write(`${question}: `);
+  writePrompt(`${question}: `);
   return readLine();
 }

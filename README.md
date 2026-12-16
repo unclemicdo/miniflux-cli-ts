@@ -92,7 +92,7 @@ prints help.
 | `entries list` | List entries (filters: `--status`, `--starred`, `--limit`, `--offset`, `--order`, `--direction`, `--search`, `--category`, `--feed`, `--published-after/-before`, `--after-entry-id/-before-entry-id`, `--with-total`, `--metadata-only`) |
 | `entries get <id>` | Show one entry (`--fetch-content` fetches original content) |
 | `entries ids` | List entry IDs matching filters (`--status`, `--starred`, `--limit`, `--offset`) |
-| `entries mark <id…>` | Mark entries `--status read\|unread\|removed` |
+| `entries mark <id…>` | Mark entries `--status read\|unread` |
 | `entries star <id>` | Toggle a bookmark |
 | `entries update <id>` | Change an entry's title and/or content (`--title`, `--content`) |
 | `entries save <id>` | Save an entry to a third-party integration |
@@ -135,6 +135,8 @@ miniflux-cli --json entries list --limit 5 --with-total
 - Exit codes: `0` success, `1` API or runtime errors (including an unhealthy
   server), `2` usage/option validation errors.
 - Without `--json`, errors go to stderr as `Error: <message>`.
+- Interactive prompts are written to stderr, keeping stdout valid JSON even
+  when a command prompts for a password.
 - Validation of numeric ranges (`--limit`, `--offset`, …) happens before any
   network request.
 
@@ -198,6 +200,46 @@ npm ci            # install dependencies
 npm run build     # compile TypeScript to dist/
 npm test          # build and run the test suite
 ```
+
+### Real-instance E2E acceptance
+
+`npm test` uses local unit and mock-server integration tests. The full
+read/write acceptance test in `test/e2e.test.ts` runs against a disposable
+Miniflux 2.3.x instance and exercises feeds, entries, categories, users, API
+keys, OPML import/export, counters, interactive confirmations, error paths,
+redirect refusal, proxy ignoring and secret redaction:
+
+```sh
+MINIFLUX_E2E_URL=http://127.0.0.1:18080 \
+MINIFLUX_E2E_API_KEY="<admin-api-key>" \
+npm run test:e2e
+```
+
+The test starts its own HTTP fixture server and expects Miniflux to be able to
+reach `MINIFLUX_E2E_FEED_URL_HOST` on the fixture port (defaults to
+`127.0.0.1`; both host variables can be set for container setups). A minimal
+disposable Docker stack on Linux, with the fixture and Miniflux on the host
+network:
+
+```sh
+docker run --rm --name mf-e2e-pg -p 127.0.0.1:15432:5432 \
+  -e POSTGRES_USER=miniflux -e POSTGRES_PASSWORD=miniflux-e2e \
+  -e POSTGRES_DB=miniflux postgres:16-alpine
+
+docker run --rm --name mf-e2e-miniflux --network host \
+  -e 'DATABASE_URL=postgres://miniflux:miniflux-e2e@127.0.0.1:15432/miniflux?sslmode=disable' \
+  -e RUN_MIGRATIONS=1 -e CREATE_ADMIN=1 \
+  -e ADMIN_USERNAME=admin -e ADMIN_PASSWORD=e2e-admin-password \
+  -e BASE_URL=http://127.0.0.1:18080 -e LISTEN_ADDR=127.0.0.1:18080 \
+  -e FETCHER_ALLOW_PRIVATE_NETWORKS=1 \
+  miniflux/miniflux:2.3.6
+```
+
+Create an admin API key in the disposable web UI or via the API, then run the
+command above. Never point `test:e2e` at a production Miniflux instance: it
+creates and deletes feeds, entries, categories, users and API keys, and runs
+`flush-history`. For a packaged-artifact check, set `MINIFLUX_E2E_BIN` to an
+installed `miniflux-cli` executable.
 
 ## Platform support
 

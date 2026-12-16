@@ -884,6 +884,21 @@ test("users create prompts for a hidden password twice and retries on mismatch",
   const mismatch = await runCli(["users", "create", "carl"], env, { input: "a\nb\n" });
   assert.notEqual(mismatch.code, 0);
   assert.equal(mock.to("/v1/users").length, 1, "mismatched confirmation must not create a user");
+
+  const asJson = await runCli(["users", "create", "dave", "--json"], env, { input: "pw-two\npw-two\n" });
+  assert.equal(asJson.code, 0);
+  assert.deepEqual(jsonOut(asJson), {});
+  assert.ok(asJson.stderr.includes("New user password"));
+  assert.ok(!asJson.stdout.includes("New user password"));
+});
+
+test("entries mark/list reject removed status before calling the API", async t => {
+  const { env, mock } = await setup(t);
+  const mark = await runCli(["entries", "mark", "1", "--status", "removed", "--json"], env);
+  expectJsonError(mark, 2, "invalid choice");
+  const list = await runCli(["entries", "list", "--status", "removed", "--json"], env);
+  expectJsonError(list, 2, "invalid choice");
+  assert.equal(mock.requests.length, 0);
 });
 
 test("users get by username, update, no-changes update and mark-read", async t => {
