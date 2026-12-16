@@ -32,15 +32,22 @@ node dist/bin.js --help
 
 ## Configuration
 
-`miniflux-cli` needs exactly two values: the base URL of your Miniflux server
-and an API key. They are resolved per field, in this order of precedence:
+`miniflux-cli` needs the base URL of your Miniflux server and authentication.
+API key authentication is preferred; HTTP Basic Auth is supported as a fallback
+when no API key is configured. URL and API key are resolved per field, in this
+order of precedence:
 
-1. **CLI options** (`--url`, `--api-key`) — a non-empty value wins.
+1. **CLI options** (`--url`, `--api-key` or `--api-key-file`) — a non-empty value wins.
 2. **Environment variables** `MINIFLUX_URL` and `MINIFLUX_API_KEY`.
 3. **Config file** (see below).
 
 Missing values fall back to the defaults `http://localhost:8080` (URL) and an
 empty API key.
+
+If no API key is configured, HTTP Basic Auth credentials can come from
+`--basic-username` plus `--basic-password` / `--basic-password-file`, or from
+`MINIFLUX_USERNAME` and `MINIFLUX_PASSWORD`. Basic credentials are never stored
+in the config file.
 
 ### Config file
 
@@ -72,9 +79,52 @@ a usage error.
 
 ## Commands
 
-Global options (usable before or after the command): `--json`, `--url <url>`,
-`--api-key <key>`, `--config <path>`, `--version`. Running without a command
-prints help.
+Global options (usable before or after the command): `--json`, `--compact`,
+`--ndjson`, `--url <url>`, `--api-key <key>`, `--api-key-file <path>`,
+`--basic-username <user>`, `--basic-password <password>`,
+`--basic-password-file <path>`, `--timeout <seconds>`, `--retry <n>`,
+`--config <path>`, `--version`. Running without a command prints help.
+
+`--timeout` sets the per-request timeout in seconds (default 30). `--retry <n>`
+retries transient failures for `GET` requests only (network errors, timeouts,
+and HTTP 408/429/5xx) with exponential backoff; mutations are never retried.
+
+### File and stdin input
+
+Options that accept a path also accept `-` to read from stdin:
+
+- Long text: `entries update --content-file <path|->`,
+  `feeds import-entry --content-file <path|->`, `import <file|->`.
+  Text is used byte-for-byte (UTF-8) with no trimming or shell interpretation.
+- Secrets: `--api-key-file`, `--basic-password-file`, `--password-file`,
+  `--cookie-file` on `users`, `feeds` and `discover`. Secret values strip one
+  trailing newline (`\n` or `\r\n`) so files created with `echo` work naturally.
+- A command may consume stdin at most once; combining two `-` inputs is a usage
+  error before any request. No option can be combined with its inline counterpart
+  (for example `--password` with `--password-file`, or `--content` with
+  `--content-file`).
+- Missing or unreadable input files are usage errors (exit 2). File contents are
+  never echoed in error messages.
+
+### Entry output modes
+
+`entries list`, `entries get` and `entries update` transform entries by default:
+HTML `content` / `original_content` is converted to Markdown and the nested
+`feed` object is reduced to `{id, title}`. Override per command:
+
+- `--raw`: no Markdown conversion and keep the full nested feed (raw form fields).
+- `--no-markdown`: keep HTML content but still slim the feed.
+- `--full-feed`: keep the full nested feed but still convert Markdown.
+- `--fields <csv>` (`entries list` / `entries get`): client-side projection, e.g.
+  `--fields id,title,status,url`; unknown field names are rejected before any
+  request. On `entries list`, `--fields` and `--metadata-only` are mutually
+  exclusive.
+- `entries list --all --max-items <n>`: page through results automatically using
+  `offset` (default maximum 1000 entries; page size follows `--limit`).
+
+Output format flags `--compact` and `--ndjson` imply `--json`: `--compact` emits
+one-line JSON per command, while `--ndjson` emits one JSON object per array item
+(one line for non-arrays).
 
 | Command | Description |
 | --- | --- |
@@ -83,47 +133,52 @@ prints help.
 | `me` | Show the authenticated user |
 | `feeds list` | List feeds (`--category <id>` restricts to a category) |
 | `feeds get <id>` | Show one feed |
-| `feeds add <url>` | Create a feed (`--category`, `--crawler`, `--user-agent`) |
-| `feeds update <id>` | Update feed fields (`--title`, `--category`, `--crawler/--no-crawler`) |
+| `feeds add <url>` | Create a feed (all documented feed fields: `--category`, `--crawler/--no-crawler`, `--user-agent`, `--cookie/--cookie-file`, credentials with `--password-file`, proxy, fetch flags, scraper/rewrite/filter rules, `--hide-globally`, `--disabled`, ...) |
+| `feeds update <id>` | Partially update any feed field (`--title`, `--feed-url`, `--site-url`, `--description`, plus every field accepted by `feeds add`, including `--cookie-file` and `--password-file`) |
 | `feeds refresh [id]` | Refresh one feed, all feeds (`--all`), or force (`--force`) |
 | `feeds delete <id>` | Delete a feed (confirmation / `--force`) |
 | `feeds mark-read <id>` | Mark all entries of a feed as read |
 | `feeds icon <id>` | Show a feed's icon |
-| `entries list` | List entries (filters: `--status`, `--starred`, `--limit`, `--offset`, `--order`, `--direction`, `--search`, `--category`, `--feed`, `--published-after/-before`, `--after-entry-id/-before-entry-id`, `--with-total`, `--metadata-only`) |
-| `entries get <id>` | Show one entry (`--fetch-content` fetches original content) |
-| `entries ids` | List entry IDs matching filters (`--status`, `--starred`, `--limit`, `--offset`) |
-| `entries mark <id…>` | Mark entries `--status read\|unread` |
+| `feeds import-entry <feed_id> <url>` | Import an external URL as an entry of a feed (`--title`, `--content/--content-file`, `--author`, `--comments-url`, `--published-at`, `--status`, `--starred`, `--tag`, `--external-id`) |
+| `entries list` | List entries (filters: repeated `--status`, `--starred/--no-starred`, `--feed`, `--category`, repeated `--tags`, `--search`, `--globally-visible`, `--after/--before`, `--published-after/-before`, `--changed-after/-before`, `--after-entry-id/-before-entry-id`; sorting `--order`, `--direction`; pagination `--limit` 1-1000, `--offset`, `--all` with `--max-items`; output `--with-total`, `--metadata-only`, `--fields`, `--raw/--no-markdown/--full-feed`). Defaults: limit 50, `published_at` desc |
+| `entries get <id>` | Show one entry (`--fetch-content` fetches original content; add `--update-content` to persist it; `--fields`, `--raw/--no-markdown/--full-feed`) |
+| `entries ids` | List entry IDs matching the same filters as `entries list` (`--limit` 1-10000; `--with-total` returns `{total, entry_ids}`; Miniflux >= 2.3.2) |
+| `entries mark <id…>` | Update entries with `--status read\|unread` and/or `--starred/--no-starred` (at least one required) |
 | `entries star <id>` | Toggle a bookmark |
-| `entries update <id>` | Change an entry's title and/or content (`--title`, `--content`) |
+| `entries update <id>` | Change an entry's title and/or content (`--title`, `--content` or `--content-file`; empty content rejected; `--raw/--no-markdown/--full-feed`) |
 | `entries save <id>` | Save an entry to a third-party integration |
-| `categories list` | List categories |
-| `categories create <title>` | Create a category |
-| `categories rename <id> <title>` | Rename a category |
+| `entries share <id>` / `entries unshare <id>` | Create or remove a public share link; `share` adds `share_url` using the configured server URL (`/share/<share_code>`) |
+| `categories list` | List categories (`--counts` adds `feed_count` and `total_unread`) |
+| `categories create <title>` | Create a category (`--hide-globally`) |
+| `categories rename <id> <title>` | Rename a category (`--hide-globally/--no-hide-globally`) |
+| `categories update <id>` | Update category title and/or global visibility (`--title`, `--hide-globally/--no-hide-globally`) |
 | `categories delete <id>` | Delete a category (confirmation / `--force`) |
 | `categories refresh <id>` | Refresh all feeds in a category |
 | `categories mark-read <id>` | Mark a category's entries as read |
 | `users list` | List users |
-| `users create <username> [password]` | Create a user (`--admin`; hidden password is prompted twice if omitted) |
+| `users create <username> [password]` | Create a user (`--password-file`, `--admin`, `--google-id`, `--openid-connect-id`; hidden password is prompted twice if neither argument nor file is given) |
 | `users get <id\|username>` | Show one user |
-| `users update <id>` | Update user fields (`--username`, `--password`, `--timezone`, `--language`, `--theme`) |
+| `users update <id>` | Update any documented user setting: identity/password (`--password` or `--password-file`), `--admin/--no-admin`, theme, language, timezone, sorting, pagination, display/gesture/default home, reading speeds, playback rate, fonts, filter rules, stylesheet/custom JS, and all boolean display preferences |
 | `users delete <id>` | Delete a user (confirmation / `--force`) |
-| `users mark-read <id>` | Mark a user's entries as read |
-| `discover <url>` | Discover feeds at a website URL |
-| `export` | Export subscriptions as OPML (`-o <file>` writes a file) |
-| `import <file>` | Import an OPML file |
+| `users mark-read <id>` | Mark a user's entries as read (current user ID only; others get 403) |
+| `discover <url>` | Discover feeds at a website URL (`--user-agent`, `--cookie/--cookie-file`, `--username`, `--password/--password-file`, `--proxy-url`, proxy/TLS/HTTP2 flags) |
+| `export` | Export subscriptions as OPML (`-o <file>` writes a file; `--json` emits the OPML as a JSON string) |
+| `import <file>` | Import an OPML file (`-` reads from stdin) |
 | `counters` | Show unread/starred counters per feed |
 | `integrations` | Show third-party integration status |
 | `icons <icon_id>` | Show a feed icon by icon ID |
+| `enclosures get <id>` / `enclosures update <id> --media-progression <seconds>` | Read an enclosure or save its playback position (non-negative seconds) |
 | `config show` / `config save <file> --url <url>` | Inspect or write the config file |
 | `flush-history` | Remove all history (confirmation / `--force`) |
-| `api-keys list` / `create --description <text>` / `delete <key_id>` | Manage API keys |
+| `api-keys list` / `create --description <text>` / `delete <key_id>` | Manage API keys (`--description` is required and non-empty; `create --token-file <path>` writes the new token to a new 0600 file without printing it) |
 
 Run `miniflux-cli <command> --help` for the full option list of each command.
 
 ## JSON mode
 
 With `--json`, all command output is a single JSON value on stdout, which makes
-the CLI scriptable:
+the CLI scriptable. `--compact` produces single-line JSON and `--ndjson` emits
+one JSON value per line for arrays; both imply `--json`.
 
 ```sh
 miniflux-cli --json me
@@ -137,8 +192,12 @@ miniflux-cli --json entries list --limit 5 --with-total
 - Without `--json`, errors go to stderr as `Error: <message>`.
 - Interactive prompts are written to stderr, keeping stdout valid JSON even
   when a command prompts for a password.
-- Validation of numeric ranges (`--limit`, `--offset`, …) happens before any
-  network request.
+- Validation of numeric ranges and IDs happens before any network request:
+  IDs must be positive, `entries list --limit` is 1-1000, `entries ids --limit`
+  is 1-10000, offsets/timestamps are non-negative, bound pairs must be ordered,
+  and `--title`/`--content` on entry updates cannot be empty.
+- `export --json` without `-o` outputs the OPML document as a JSON string, so
+  every `--json` invocation still emits exactly one JSON value.
 
 ## Destructive commands
 
@@ -162,10 +221,22 @@ mutating commands run without confirmation.
 - No proxy is configured from environment variables (`HTTP_PROXY` etc. are
   ignored).
 - `entries get --fetch-content` fetches the original content with
-  `update_content=false`, i.e. the server-side entry is not modified.
-- `api-keys create` hides any returned token; manage actual credentials in the
-  Miniflux web UI. Prefer `MINIFLUX_API_KEY` over `--api-key` so the key does not
-  appear in shell history or process arguments.
+  `update_content=false`, i.e. the server-side entry is not modified; pass
+  `--update-content` to save the fetched content to the entry.
+- `api-keys create` hides any returned token in output. Use `--token-file <path>`
+  to create a privileged (0600) file containing the token so the new key is
+  actually usable; the command refuses to overwrite existing paths and removes
+  the file if key creation fails. Prefer `MINIFLUX_API_KEY` or `--api-key-file`
+  over `--api-key` so the key does not appear in shell history or process
+  arguments. Use `--password-file` / `--cookie-file` (or stdin via `-`) for feed
+  and user credentials instead of inline flags, and pass long entry content with
+  `--content-file` to avoid shell quoting and command-line length limits.
+- `--basic-password-file` / `MINIFLUX_PASSWORD` values are redacted from API
+  error output just like the API key.
+- Secret values read from files or stdin are registered as redaction values for
+  the rest of the invocation, so API error messages cannot echo them back.
+- Feed `password`, `cookie`, user `password`, and API key responses are redacted
+  in JSON and text output by key name.
 
 ## Miniflux API version notes
 
