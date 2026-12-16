@@ -1,19 +1,56 @@
 import { promises as fs } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { Command, InvalidArgumentError, Option } from "commander";
-import { ExitError, UsageError, CliError } from "./errors.js";
+import { ExitError, UsageError } from "./errors.js";
 import { redactText } from "./redact.js";
 import { optimizeEntry } from "./markdown.js";
 import { resolveConfig, saveConfig, type ResolvedConfig } from "./config.js";
-import { MinifluxClient } from "./client.js";
-import { confirmOrAbort, emit, emitTable, jsonText, promptHidden } from "./output.js";
+import { MinifluxClient, type MinifluxClientConfig } from "./client.js";
+import {
+  confirmOrAbort,
+  emit,
+  emitTable,
+  jsonText,
+  promptHidden,
+  setJsonOutputFormat,
+} from "./output.js";
 import { VERSION } from "./version.js";
 
 interface RootOpts {
   json?: boolean;
+  compact?: boolean;
+  ndjson?: boolean;
   url?: string;
   apiKey?: string;
+  apiKeyFile?: string;
+  basicUsername?: string;
+  basicPassword?: string;
+  basicPasswordFile?: string;
+  timeout?: number;
+  retry?: number;
   config?: string;
 }
+
+const ENTRY_ORDER_CHOICES = [
+  "id",
+  "status",
+  "changed_at",
+  "published_at",
+  "created_at",
+  "category_title",
+  "category_id",
+  "title",
+  "author",
+];
+
+const USER_THEME_CHOICES = [
+  "light_serif",
+  "light_sans_serif",
+  "dark_serif",
+  "dark_sans_serif",
+  "system_serif",
+  "system_sans_serif",
+];
 
 const ENTRY_METADATA_FIELDS: Record<string, true> = {
   id: true,
@@ -29,7 +66,72 @@ const ENTRY_METADATA_FIELDS: Record<string, true> = {
   feed: true,
 };
 
-function intParser(min?: number): (value: string) => number {
+const ENTRY_OUTPUT_FIELDS: Record<string, true> = {
+  id: true,
+  user_id: true,
+  feed_id: true,
+  status: true,
+  hash: true,
+  title: true,
+  url: true,
+  comments_url: true,
+  published_at: true,
+  created_at: true,
+  changed_at: true,
+  content: true,
+  author: true,
+  share_code: true,
+  starred: true,
+  reading_time: true,
+  enclosures: true,
+  feed: true,
+  tags: true,
+  original_content: true,
+  external_id: true,
+};
+
+interface EntryFormatOptions {
+  raw?: boolean;
+  markdown?: boolean;
+  fullFeed?: boolean;
+}
+
+function formatEntry(
+  entry: Record<string, unknown>,
+  opts: EntryFormatOptions,
+): Record<string, unknown> {
+  return optimizeEntry(entry, {
+    markdown: !opts.raw && opts.markdown !== false,
+    fullFeed: Boolean(opts.raw || opts.fullFeed),
+  });
+}
+
+function parseEntryFields(value: string): string[] {
+  const fields = value.split(",").map((field) => field.trim()).filter(Boolean);
+  if (fields.length === 0) {
+    throw new UsageError("--fields requires at least one field name");
+  }
+  const unknown = fields.filter((field) => !ENTRY_OUTPUT_FIELDS[field]);
+  if (unknown.length > 0) {
+    throw new UsageError(`Unknown entry field(s): ${unknown.join(", ")}`);
+  }
+  return [...new Set(fields)];
+}
+
+function projectEntryFields(
+  entry: Record<string, unknown>,
+  fields: string[],
+): Record<string, unknown> {
+  const projected: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(entry, field)) {
+      projected[field] = entry[field];
+    }
+  }
+  return projected;
+}
+
+function intParser(min?: number, max?: number): (value: string) => number {
   return (value: string): number => {
     if (!/^-?\d+$/.test(value)) {
       throw new InvalidArgumentError(`'${value}' is not a valid integer`);
@@ -37,6 +139,24 @@ function intParser(min?: number): (value: string) => number {
     const parsed = Number(value);
     if (min !== undefined && parsed < min) {
       throw new InvalidArgumentError(`'${value}' must be >= ${min}`);
+    }
+    if (max !== undefined && parsed > max) {
+      throw new InvalidArgumentError(`'${value}' must be <= ${max}`);
+    }
+    return parsed;
+  };
+}
+
+const idParser = intParser(1);
+
+function floatParser(min: number, max: number): (value: string) => number {
+  return (value: string): number => {
+    const parsed = Number(value);
+    if (value.trim() === "" || !Number.isFinite(parsed)) {
+      throw new InvalidArgumentError(`'${value}' is not a valid number`);
+    }
+    if (parsed < min || parsed > max) {
+      throw new InvalidArgumentError(`'${value}' must be between ${min} and ${max}`);
     }
     return parsed;
   };
@@ -52,9 +172,13 @@ function choiceParser(choices: string[]): (value: string) => string {
   };
 }
 
-function collectStatus(value: string, previous: string[]): string[] {
-  previous.push(choiceParser(["read", "unread"])(value));
-  return previous;
+function collectChoice(choices: string[]): (value: string, previous: string[]) => string[] {
+  const parse = choiceParser(choices);
+  return (value: string, previous: string[] = []): string[] => [...previous, parse(value)];
+}
+
+function collectText(value: string, previous: string[] = []): string[] {
+  return [...previous, value];
 }
 
 function trunc(value: unknown, max: number): string {
@@ -79,14 +203,17 @@ function pickMetadataFields(entry: Record<string, unknown>): Record<string, unkn
 
 function collectArgvSecrets(argv: string[]): string[] {
   const found: string[] = [];
+  const secretFlags = ["--api-key", "--password", "--cookie", "--basic-password"];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] as string;
-    if (arg === "--api-key") {
-      const value = argv[i + 1];
-      if (value) found.push(value);
-    } else if (arg.startsWith("--api-key=")) {
-      const value = arg.slice("--api-key=".length);
-      if (value) found.push(value);
+    for (const flag of secretFlags) {
+      if (arg === flag) {
+        const value = argv[i + 1];
+        if (value) found.push(value);
+      } else if (arg.startsWith(`${flag}=`)) {
+        const value = arg.slice(flag.length + 1);
+        if (value) found.push(value);
+      }
     }
   }
   return found;
@@ -101,19 +228,397 @@ async function promptNewPassword(): Promise<string> {
   }
 }
 
+// ---------------------------------------------------------------- shared option groups
+
+interface EntryFilterOpts {
+  status?: string[];
+  starred?: boolean;
+  feed?: number;
+  category?: number;
+  tags?: string[];
+  search?: string;
+  globallyVisible?: boolean;
+  after?: number;
+  before?: number;
+  publishedAfter?: number;
+  publishedBefore?: number;
+  changedAfter?: number;
+  changedBefore?: number;
+  afterEntryId?: number;
+  beforeEntryId?: number;
+  order?: string;
+  direction?: string;
+  limit?: number;
+  offset?: number;
+}
+
+function addEntryFilterOptions(cmd: Command): void {
+  cmd
+    .option(
+      "--status <status>",
+      "Entry status filter (repeatable; read or unread).",
+      collectChoice(["read", "unread"]),
+      [],
+    )
+    .option("--starred", "Only starred entries.")
+    .option("--no-starred", "Only unstarred entries.")
+    .option("--feed <id>", "Filter by feed ID.", idParser)
+    .option("--category <id>", "Filter by category ID.", idParser)
+    .option("--tags <tag>", "Only entries with this tag (repeatable).", collectText, [])
+    .option("--search <query>", "Full-text search query.")
+    .option("--globally-visible", "Exclude entries hidden from the global unread list.")
+     .option("--after <ts>", "Alias for --published-after.", intParser(0))
+     .option("--before <ts>", "Alias for --published-before.", intParser(0))
+     .option("--published-after <ts>", "Only entries published after this Unix timestamp.", intParser(0))
+     .option("--published-before <ts>", "Only entries published before this Unix timestamp.", intParser(0))
+    .option("--changed-after <ts>", "Only entries changed after this Unix timestamp.", intParser(0))
+    .option("--changed-before <ts>", "Only entries changed before this Unix timestamp.", intParser(0))
+    .option("--after-entry-id <id>", "Only entries with an ID greater than this.", idParser)
+    .option("--before-entry-id <id>", "Only entries with an ID lower than this.", idParser)
+    .addOption(new Option("--order <field>", "Sort field.").choices(ENTRY_ORDER_CHOICES))
+    .addOption(new Option("--direction <dir>", "Sort direction.").choices(["asc", "desc"]));
+}
+
+function buildEntryFilters(opts: EntryFilterOpts): Record<string, unknown> {
+  const filters: Record<string, unknown> = {};
+  if (opts.status && opts.status.length > 0) filters.status = opts.status;
+  if (opts.starred !== undefined) filters.starred = opts.starred;
+  if (opts.feed !== undefined) filters.feed_id = opts.feed;
+  if (opts.category !== undefined) filters.category_id = opts.category;
+  if (opts.tags && opts.tags.length > 0) filters.tags = opts.tags;
+  if (opts.search !== undefined) filters.search = opts.search;
+   if (opts.globallyVisible) filters.globally_visible = true;
+  if (opts.after !== undefined && opts.publishedAfter !== undefined) {
+    throw new UsageError("Use either --after or --published-after, not both");
+  }
+  if (opts.before !== undefined && opts.publishedBefore !== undefined) {
+    throw new UsageError("Use either --before or --published-before, not both");
+  }
+  if (opts.publishedAfter !== undefined) filters.published_after = opts.publishedAfter;
+  else if (opts.after !== undefined) filters.published_after = opts.after;
+  if (opts.publishedBefore !== undefined) filters.published_before = opts.publishedBefore;
+  else if (opts.before !== undefined) filters.published_before = opts.before;
+  if (opts.changedAfter !== undefined) filters.changed_after = opts.changedAfter;
+  if (opts.changedBefore !== undefined) filters.changed_before = opts.changedBefore;
+  if (opts.afterEntryId !== undefined) filters.after_entry_id = opts.afterEntryId;
+  if (opts.beforeEntryId !== undefined) filters.before_entry_id = opts.beforeEntryId;
+  if (opts.order !== undefined) filters.order = opts.order;
+  if (opts.direction !== undefined) filters.direction = opts.direction;
+  if (opts.limit !== undefined) filters.limit = opts.limit;
+  if (opts.offset !== undefined) filters.offset = opts.offset;
+  return filters;
+}
+
+function validateEntryFilterBounds(filters: Record<string, unknown>): void {
+  const publishedAfter = filters["published_after"];
+  const publishedBefore = filters["published_before"];
+  if (
+    typeof publishedAfter === "number" &&
+    typeof publishedBefore === "number" &&
+    publishedAfter >= publishedBefore
+  ) {
+    throw new UsageError("--published-after must be earlier than --published-before");
+  }
+  const changedAfter = filters["changed_after"];
+  const changedBefore = filters["changed_before"];
+  if (
+    typeof changedAfter === "number" &&
+    typeof changedBefore === "number" &&
+    changedAfter >= changedBefore
+  ) {
+    throw new UsageError("--changed-after must be earlier than --changed-before");
+  }
+  const afterEntryId = filters["after_entry_id"];
+  const beforeEntryId = filters["before_entry_id"];
+  if (
+    typeof afterEntryId === "number" &&
+    typeof beforeEntryId === "number" &&
+    afterEntryId >= beforeEntryId
+  ) {
+    throw new UsageError("--after-entry-id must be below --before-entry-id");
+  }
+}
+
+interface FeedFieldOpts {
+  category?: number;
+  crawler?: boolean;
+  title?: string;
+  feedUrl?: string;
+  siteUrl?: string;
+  description?: string;
+  userAgent?: string;
+  cookie?: string;
+  cookieFile?: string;
+  username?: string;
+  password?: string;
+  passwordFile?: string;
+  proxyUrl?: string;
+  fetchViaProxy?: boolean;
+  allowSelfSignedCertificates?: boolean;
+  disableHttp2?: boolean;
+  ignoreHttpCache?: boolean;
+  disabled?: boolean;
+  mediaPlayer?: boolean;
+  hideGlobally?: boolean;
+  ignoreEntryUpdates?: boolean;
+  scraperRules?: string;
+  rewriteRules?: string;
+  urlrewriteRules?: string;
+  blocklistRules?: string;
+  keeplistRules?: string;
+  blockFilterEntryRules?: string;
+  keepFilterEntryRules?: string;
+}
+
+function addFeedFieldOptions(cmd: Command, includeUpdateFields: boolean): void {
+  cmd
+    .option("--category <id>", "Category ID.", idParser)
+    .option("--crawler", "Enable the full-text crawler.")
+    .option("--no-crawler", "Disable the full-text crawler.")
+    .option("--user-agent <agent>", "User agent sent when fetching the feed.")
+    .option("--cookie <cookie>", "Cookie header sent when fetching the feed.")
+    .option("--cookie-file <path>", "Read cookie header from a file, or '-' for stdin.")
+    .option("--username <username>", "HTTP Basic username for the feed.")
+    .option("--password <password>", "HTTP Basic password for the feed.")
+    .option("--password-file <path>", "Read HTTP Basic password from a file, or '-' for stdin.")
+    .option("--proxy-url <url>", "Proxy URL for this feed (http, https, socks5 or socks5h).")
+    .option("--fetch-via-proxy", "Use the global HTTP_CLIENT_PROXY for this feed.")
+    .option("--no-fetch-via-proxy", "Do not use the global proxy for this feed.")
+    .option("--allow-self-signed-certificates", "Allow self-signed TLS certificates.")
+    .option("--no-allow-self-signed-certificates", "Reject self-signed TLS certificates.")
+    .option("--disable-http2", "Disable HTTP/2 for this feed.")
+    .option("--no-disable-http2", "Enable HTTP/2 for this feed.")
+    .option("--ignore-http-cache", "Ignore the HTTP cache when fetching the feed.")
+    .option("--no-ignore-http-cache", "Use the HTTP cache when fetching the feed.")
+    .option("--disabled", "Disable the feed.")
+    .option("--no-disabled", "Enable the feed.")
+    .option("--media-player", "Allow the media player (no_media_player=false).")
+    .option("--no-media-player", "Disable the media player (no_media_player=true).")
+    .option("--hide-globally", "Hide entries from the global unread list.")
+    .option("--no-hide-globally", "Show entries in the global unread list.")
+    .option("--ignore-entry-updates", "Do not update entries when the feed changes.")
+    .option("--no-ignore-entry-updates", "Update entries when the feed changes.")
+    .option("--scraper-rules <rules>", "Scraper rules.")
+    .option("--rewrite-rules <rules>", "Rewrite rules.")
+    .option("--urlrewrite-rules <rules>", "URL rewrite rules.")
+    .option("--blocklist-rules <rules>", "Blocklist rules.")
+    .option("--keeplist-rules <rules>", "Keeplist rules.")
+    .option("--block-filter-entry-rules <rules>", "Block entry filter rules.")
+    .option("--keep-filter-entry-rules <rules>", "Keep entry filter rules.");
+  if (includeUpdateFields) {
+    cmd
+      .option("--title <title>", "Feed title.")
+      .option("--feed-url <url>", "Feed URL.")
+      .option("--site-url <url>", "Website URL.")
+      .option("--description <description>", "Feed description.")
+  }
+}
+
+function buildFeedFields(opts: FeedFieldOpts): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  if (opts.category !== undefined) fields["category_id"] = opts.category;
+  if (opts.crawler !== undefined) fields["crawler"] = opts.crawler;
+  if (opts.title !== undefined) fields["title"] = opts.title;
+  if (opts.feedUrl !== undefined) fields["feed_url"] = opts.feedUrl;
+  if (opts.siteUrl !== undefined) fields["site_url"] = opts.siteUrl;
+  if (opts.description !== undefined) fields["description"] = opts.description;
+  if (opts.userAgent !== undefined) fields["user_agent"] = opts.userAgent;
+  if (opts.cookie !== undefined) fields["cookie"] = opts.cookie;
+  if (opts.username !== undefined) fields["username"] = opts.username;
+  if (opts.password !== undefined) fields["password"] = opts.password;
+  if (opts.proxyUrl !== undefined) fields["proxy_url"] = opts.proxyUrl;
+  if (opts.fetchViaProxy !== undefined) fields["fetch_via_proxy"] = opts.fetchViaProxy;
+  if (opts.allowSelfSignedCertificates !== undefined) {
+    fields["allow_self_signed_certificates"] = opts.allowSelfSignedCertificates;
+  }
+  if (opts.disableHttp2 !== undefined) fields["disable_http2"] = opts.disableHttp2;
+  if (opts.ignoreHttpCache !== undefined) fields["ignore_http_cache"] = opts.ignoreHttpCache;
+  if (opts.disabled !== undefined) fields["disabled"] = opts.disabled;
+  if (opts.mediaPlayer !== undefined) {
+    fields["no_media_player"] = !opts.mediaPlayer;
+  }
+  if (opts.hideGlobally !== undefined) fields["hide_globally"] = opts.hideGlobally;
+  if (opts.ignoreEntryUpdates !== undefined) {
+    fields["ignore_entry_updates"] = opts.ignoreEntryUpdates;
+  }
+  if (opts.scraperRules !== undefined) fields["scraper_rules"] = opts.scraperRules;
+  if (opts.rewriteRules !== undefined) fields["rewrite_rules"] = opts.rewriteRules;
+  if (opts.urlrewriteRules !== undefined) fields["urlrewrite_rules"] = opts.urlrewriteRules;
+  if (opts.blocklistRules !== undefined) fields["blocklist_rules"] = opts.blocklistRules;
+  if (opts.keeplistRules !== undefined) fields["keeplist_rules"] = opts.keeplistRules;
+  if (opts.blockFilterEntryRules !== undefined) {
+    fields["block_filter_entry_rules"] = opts.blockFilterEntryRules;
+  }
+  if (opts.keepFilterEntryRules !== undefined) {
+    fields["keep_filter_entry_rules"] = opts.keepFilterEntryRules;
+  }
+  return fields;
+}
+
+interface UserUpdateOpts {
+  username?: string;
+  password?: string;
+  admin?: boolean;
+  theme?: string;
+  language?: string;
+  timezone?: string;
+  entrySortingDirection?: string;
+  entrySortingOrder?: string;
+  entriesPerPage?: number;
+  categoriesSortingOrder?: string;
+  defaultHomePage?: string;
+  displayMode?: string;
+  gestureNav?: string;
+  defaultReadingSpeed?: number;
+  cjkReadingSpeed?: number;
+  mediaPlaybackRate?: number;
+  externalFontHosts?: string;
+  blockFilterEntryRules?: string;
+  keepFilterEntryRules?: string;
+  stylesheet?: string;
+  customJs?: string;
+  markReadOnView?: boolean;
+  markReadOnMediaPlayerCompletion?: boolean;
+  alwaysOpenExternalLinks?: boolean;
+  openExternalLinksInNewTab?: boolean;
+  keyboardShortcuts?: boolean;
+   showReadingTime?: boolean;
+   entrySwipe?: boolean;
+   passwordFile?: string;
+ }
+
+function addUserUpdateOptions(cmd: Command): void {
+  cmd
+    .option("--username <username>", "New username.")
+    .option("--password <password>", "New password.")
+    .option("--password-file <path>", "Read new password from a file, or '-' for stdin.")
+    .option("--admin", "Grant administrator rights (is_admin=true).")
+    .option("--no-admin", "Revoke administrator rights (is_admin=false).")
+    .addOption(new Option("--theme <theme>", "UI theme.").choices(USER_THEME_CHOICES))
+    .option("--language <lang>", "Locale code, e.g. en_US or fr_FR.")
+    .option("--timezone <tz>", "IANA timezone name, e.g. Europe/Paris.")
+    .addOption(
+      new Option("--entry-sorting-direction <dir>", "Entry sorting direction.").choices(["asc", "desc"]),
+    )
+    .addOption(
+      new Option("--entry-sorting-order <order>", "Entry sorting order.").choices([
+        "published_at",
+        "created_at",
+      ]),
+    )
+    .option("--entries-per-page <n>", "Entries per page (1-1000).", intParser(1, 1000))
+    .addOption(
+      new Option("--categories-sorting-order <order>", "Categories sorting order.").choices([
+        "alphabetical",
+        "unread_count",
+      ]),
+    )
+    .addOption(
+      new Option("--default-home-page <page>", "Default home page.").choices([
+        "unread",
+        "starred",
+        "history",
+        "feeds",
+        "categories",
+      ]),
+    )
+    .addOption(
+      new Option("--display-mode <mode>", "Display mode.").choices([
+        "fullscreen",
+        "standalone",
+        "minimal-ui",
+        "browser",
+      ]),
+    )
+    .addOption(
+      new Option("--gesture-nav <nav>", "Gesture navigation.").choices(["none", "tap", "swipe"]),
+    )
+    .option("--default-reading-speed <wpm>", "Default reading speed in words per minute.", intParser(1))
+    .option("--cjk-reading-speed <wpm>", "CJK reading speed in words per minute.", intParser(1))
+    .option("--media-playback-rate <rate>", "Media playback rate (0.25-4).", floatParser(0.25, 4))
+    .option("--external-font-hosts <hosts>", "Space-separated external font hosts.")
+    .option("--block-filter-entry-rules <rules>", "Block entry filter rules.")
+    .option("--keep-filter-entry-rules <rules>", "Keep entry filter rules.")
+    .option("--stylesheet <css>", "Custom stylesheet.")
+    .option("--custom-js <js>", "Custom JavaScript.")
+    .option("--mark-read-on-view", "Mark entries read when viewed.")
+    .option("--no-mark-read-on-view", "Do not mark entries read when viewed.")
+    .option(
+      "--mark-read-on-media-player-completion",
+      "Mark entries read when the media player finishes.",
+    )
+    .option(
+      "--no-mark-read-on-media-player-completion",
+      "Do not mark entries read when the media player finishes.",
+    )
+    .option("--always-open-external-links", "Always open external links.")
+    .option("--no-always-open-external-links", "Do not always open external links.")
+    .option("--open-external-links-in-new-tab", "Open external links in a new tab.")
+    .option("--no-open-external-links-in-new-tab", "Open external links in the same tab.")
+    .option("--keyboard-shortcuts", "Enable keyboard shortcuts.")
+    .option("--no-keyboard-shortcuts", "Disable keyboard shortcuts.")
+    .option("--show-reading-time", "Show reading time.")
+    .option("--no-show-reading-time", "Hide reading time.")
+    .option("--entry-swipe", "Enable entry swipe.")
+    .option("--no-entry-swipe", "Disable entry swipe.");
+}
+
+function buildUserFields(opts: UserUpdateOpts): Record<string, unknown> {
+  const candidates: Record<string, unknown> = {
+    username: opts.username,
+    password: opts.password,
+    is_admin: opts.admin,
+    theme: opts.theme,
+    language: opts.language,
+    timezone: opts.timezone,
+    entry_sorting_direction: opts.entrySortingDirection,
+    entry_sorting_order: opts.entrySortingOrder,
+    entries_per_page: opts.entriesPerPage,
+    categories_sorting_order: opts.categoriesSortingOrder,
+    default_home_page: opts.defaultHomePage,
+    display_mode: opts.displayMode,
+    gesture_nav: opts.gestureNav,
+    default_reading_speed: opts.defaultReadingSpeed,
+    cjk_reading_speed: opts.cjkReadingSpeed,
+    media_playback_rate: opts.mediaPlaybackRate,
+    external_font_hosts: opts.externalFontHosts,
+    block_filter_entry_rules: opts.blockFilterEntryRules,
+    keep_filter_entry_rules: opts.keepFilterEntryRules,
+    stylesheet: opts.stylesheet,
+    custom_js: opts.customJs,
+    mark_read_on_view: opts.markReadOnView,
+    mark_read_on_media_player_completion: opts.markReadOnMediaPlayerCompletion,
+    always_open_external_links: opts.alwaysOpenExternalLinks,
+    open_external_links_in_new_tab: opts.openExternalLinksInNewTab,
+    keyboard_shortcuts: opts.keyboardShortcuts,
+    show_reading_time: opts.showReadingTime,
+    entry_swipe: opts.entrySwipe,
+  };
+  const fields: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(candidates)) {
+    if (value !== undefined) fields[key] = value;
+  }
+  return fields;
+}
+
 export async function runCli(argv: string[]): Promise<number> {
-  const jsonMode = argv.includes("--json");
+  const compactMode = argv.includes("--compact") || argv.includes("--ndjson");
+  const jsonMode = argv.includes("--json") || compactMode;
   const secrets = collectArgvSecrets(argv);
   const envKey = process.env.MINIFLUX_API_KEY;
   if (envKey) secrets.push(envKey);
+  const envPassword = process.env.MINIFLUX_PASSWORD;
+  if (envPassword) secrets.push(envPassword);
 
   let cachedConfig: ResolvedConfig | null = null;
   let cachedClient: MinifluxClient | null = null;
+  let cachedBasicAuth: { username: string; password: string } | null = null;
+  let basicAuthResolved = false;
 
   function reportError(message: string, isUsage: boolean): number {
     const redacted = redactText(message, secrets);
     if (jsonMode) {
-      console.log(jsonText({ error_message: redacted }));
+      console.log(jsonText({ error_message: redacted }, compactMode));
     } else {
       console.error(`Error: ${redacted}`);
     }
@@ -121,25 +626,118 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   function jsonOut(): boolean {
-    return Boolean((program.opts() as RootOpts).json);
+    const opts = program.opts() as RootOpts;
+    return Boolean(opts.json || opts.compact || opts.ndjson);
+  }
+
+  let stdinConsumed = false;
+
+  async function readTextInput(source: string, label: string): Promise<string> {
+    try {
+      if (source === "-") {
+        if (stdinConsumed) {
+          throw new UsageError("Only one option can read from stdin ('-')");
+        }
+        stdinConsumed = true;
+        const chunks: Buffer[] = [];
+        for await (const chunk of process.stdin) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        }
+        return Buffer.concat(chunks).toString("utf8");
+      }
+      return await fs.readFile(source, "utf8");
+    } catch (err) {
+      if (err instanceof UsageError) throw err;
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new UsageError(`Cannot read ${label} from '${source}': ${detail}`);
+    }
+  }
+
+  async function readSecretInput(source: string, label: string): Promise<string> {
+    const value = (await readTextInput(source, label)).replace(/\r?\n$/, "");
+    if (value) secrets.push(value);
+    return value;
   }
 
   async function getConfig(): Promise<ResolvedConfig> {
     if (cachedConfig) return cachedConfig;
     const opts = program.opts() as RootOpts;
+    if (opts.apiKey !== undefined && opts.apiKeyFile !== undefined) {
+      throw new UsageError("Use either --api-key or --api-key-file, not both");
+    }
+    let apiKey = opts.apiKey ?? undefined;
+    if (opts.apiKeyFile !== undefined) {
+      apiKey = await readSecretInput(opts.apiKeyFile, "API key");
+      if (apiKey === "") throw new UsageError("API key file is empty");
+    }
     cachedConfig = await resolveConfig({
       configFile: opts.config ?? undefined,
       url: opts.url ?? undefined,
-      apiKey: opts.apiKey ?? undefined,
+      apiKey,
     });
     if (cachedConfig.apiKey) secrets.push(cachedConfig.apiKey);
     return cachedConfig;
   }
 
+  async function resolveFeedFields(opts: FeedFieldOpts): Promise<Record<string, unknown>> {
+    if (opts.password !== undefined && opts.passwordFile !== undefined) {
+      throw new UsageError("Use either --password or --password-file, not both");
+    }
+    if (opts.cookie !== undefined && opts.cookieFile !== undefined) {
+      throw new UsageError("Use either --cookie or --cookie-file, not both");
+    }
+    if (opts.passwordFile === "-" && opts.cookieFile === "-") {
+      throw new UsageError("Only one option can read from stdin ('-')");
+    }
+    const fields = buildFeedFields(opts);
+    if (opts.passwordFile !== undefined) {
+      fields["password"] = await readSecretInput(opts.passwordFile, "password");
+    }
+    if (opts.cookieFile !== undefined) {
+      fields["cookie"] = await readSecretInput(opts.cookieFile, "cookie");
+    }
+    return fields;
+  }
+
+  async function getBasicAuth(): Promise<{ username: string; password: string } | null> {
+    if (basicAuthResolved) return cachedBasicAuth;
+    basicAuthResolved = true;
+    const opts = program.opts() as RootOpts;
+    if (opts.basicPassword !== undefined && opts.basicPasswordFile !== undefined) {
+      throw new UsageError("Use either --basic-password or --basic-password-file, not both");
+    }
+    let password = opts.basicPassword;
+    if (opts.basicPasswordFile !== undefined) {
+      password = await readSecretInput(opts.basicPasswordFile, "basic auth password");
+    }
+    if (password === undefined) password = process.env.MINIFLUX_PASSWORD;
+    const username = opts.basicUsername ?? process.env.MINIFLUX_USERNAME;
+    if (username === undefined && password === undefined) return null;
+    if (!username || !password) {
+      throw new UsageError("HTTP Basic Auth requires both username and password");
+    }
+    cachedBasicAuth = { username, password };
+    return cachedBasicAuth;
+  }
+
   async function getClient(): Promise<MinifluxClient> {
     if (!cachedClient) {
       const config = await getConfig();
-      cachedClient = new MinifluxClient({ url: config.url, apiKey: config.apiKey });
+      const opts = program.opts() as RootOpts;
+      const clientConfig: MinifluxClientConfig = {
+        url: config.url,
+        apiKey: config.apiKey,
+      };
+      if (opts.timeout !== undefined) clientConfig.timeoutMs = opts.timeout * 1000;
+      if (opts.retry !== undefined) clientConfig.retries = opts.retry;
+      if (!config.apiKey) {
+        const basic = await getBasicAuth();
+        if (basic) {
+          clientConfig.username = basic.username;
+          clientConfig.password = basic.password;
+        }
+      }
+      cachedClient = new MinifluxClient(clientConfig);
     }
     return cachedClient;
   }
@@ -150,23 +748,49 @@ export async function runCli(argv: string[]): Promise<number> {
     .description(
       "Agent-native CLI for Miniflux RSS reader.\n\n" +
         "Commands:\n" +
-        "  feeds      - Manage RSS subscriptions\n" +
-        "  entries    - Read and manage articles\n" +
-        "  categories - Organize feeds into categories\n" +
-        "  users      - User management (admin)\n" +
-        "  discover   - Find feeds from URLs\n" +
-        "  export     - Export/import OPML\n" +
-        "  counters   - Get read/unread statistics\n" +
-        "  config     - Configure connection settings\n\n" +
+        "  feeds       - Manage RSS subscriptions and feed-scoped entries\n" +
+        "  entries     - Read and manage articles\n" +
+        "  categories  - Organize feeds into categories\n" +
+        "  users       - User management (admin)\n" +
+        "  discover    - Find feeds from URLs\n" +
+        "  export      - Export subscriptions as OPML\n" +
+        "  import      - Import subscriptions from OPML\n" +
+        "  counters    - Get read/unread statistics\n" +
+        "  enclosures  - Read and update enclosure playback position\n" +
+        "  config      - Configure connection settings\n\n" +
         "Use --json flag for machine-readable output.",
     )
-    .version(VERSION, "--version", "Output the version number")
+    .version(VERSION, "--version", "Output the CLI version number.")
     .option("--json", "Output in JSON format.")
+    .option("--compact", "Compact single-line JSON output (implies --json).")
+    .option("--ndjson", "Newline-delimited JSON output for arrays (implies --json).")
     .option("--url <url>", "Miniflux server URL.")
     .option("--api-key <key>", "Miniflux API key.")
+    .option("--api-key-file <path>", "Read the Miniflux API key from a file, or '-' for stdin.")
+    .option(
+      "--basic-username <user>",
+      "HTTP Basic Auth username (used when no API key is configured).",
+    )
+    .option(
+      "--basic-password <password>",
+      "HTTP Basic Auth password (used when no API key is configured).",
+    )
+    .option(
+      "--basic-password-file <path>",
+      "Read HTTP Basic Auth password from a file, or '-' for stdin.",
+    )
+    .option("--timeout <seconds>", "Request timeout in seconds.", intParser(1))
+    .option("--retry <n>", "Retry transient failures for GET requests up to N times.", intParser(0, 10))
     .option("--config <path>", "Config file path.");
 
   program.configureOutput({ writeErr: () => "" });
+  program.hook("preAction", () => {
+    const opts = program.opts() as RootOpts;
+    setJsonOutputFormat({
+      compact: Boolean(opts.compact || opts.ndjson),
+      ndjson: Boolean(opts.ndjson),
+    });
+  });
 
   program.exitOverride((err) => {
     if (err.code === "commander.helpDisplayed" || err.code === "commander.version") {
@@ -222,12 +846,12 @@ export async function runCli(argv: string[]): Promise<number> {
   feeds
     .command("list")
     .description("List all feeds.")
-    .option("--category <id>", "Filter by category ID.", intParser())
+    .option("--category <id>", "Filter by category ID.", idParser)
     .action(async (opts: { category?: number }) => {
       const json = jsonOut();
       const client = await getClient();
       const list = asArray(
-        opts.category ? await client.getCategoryFeeds(opts.category) : await client.getFeeds(),
+        opts.category !== undefined ? await client.getCategoryFeeds(opts.category) : await client.getFeeds(),
       );
       if (json) {
         emit(list, { json });
@@ -246,61 +870,49 @@ export async function runCli(argv: string[]): Promise<number> {
   feeds
     .command("get")
     .description("Get feed details.")
-    .argument("<feed_id>", "Feed ID.", intParser())
+    .argument("<feed_id>", "Feed ID.", idParser)
     .action(async (feedId: number) => {
       const client = await getClient();
       emit(await client.getFeed(feedId), { json: jsonOut() });
     });
 
-  feeds
-    .command("add")
-    .description("Subscribe to a new feed.")
-    .argument("<url>", "Feed URL.")
-    .option("--category <id>", "Category ID.", intParser())
-    .option("--crawler", "Enable full-text crawler.")
-    .option("--user-agent <agent>", "Custom user agent.")
-    .action(async (url: string, opts: { category?: number; crawler?: boolean; userAgent?: string }) => {
-      const client = await getClient();
-      const feedOpts: { categoryId?: number; crawler?: boolean; userAgent?: string } = {};
-      if (opts.category) feedOpts.categoryId = opts.category;
-      if (opts.crawler) feedOpts.crawler = true;
-      if (opts.userAgent) feedOpts.userAgent = opts.userAgent;
-      const result = await client.createFeed(url, feedOpts);
-      const feedId = (result as Record<string, unknown> | null | undefined)?.feed_id;
-      emit(result, {
-        json: jsonOut(),
-        message: `✓ Created feed: ${feedId === undefined || feedId === null ? "unknown" : String(feedId)}`,
-      });
+  const feedAdd = feeds.command("add").description("Subscribe to a new feed.")
+    .argument("<url>", "Feed URL.");
+  addFeedFieldOptions(feedAdd, false);
+  feedAdd.action(async (url: string, opts: FeedFieldOpts) => {
+    const fields = await resolveFeedFields(opts);
+    const client = await getClient();
+    const result = await client.createFeed(url, fields);
+    const feedId = (result as Record<string, unknown> | null | undefined)?.feed_id;
+    emit(result, {
+      json: jsonOut(),
+      message: `✓ Created feed: ${feedId === undefined || feedId === null ? "unknown" : String(feedId)}`,
     });
+  });
 
-  feeds
-    .command("update")
-    .description("Update feed settings.")
-    .argument("<feed_id>", "Feed ID.", intParser())
-    .option("--title <title>", "New title.")
-    .option("--category <id>", "New category ID.", intParser())
-    .option("--crawler", "Enable crawler.")
-    .option("--no-crawler", "Disable crawler.")
-    .action(async (feedId: number, opts: { title?: string; category?: number; crawler?: boolean }) => {
-      const client = await getClient();
-      const fields: Record<string, unknown> = {};
-      if (opts.title) fields.title = opts.title;
-      if (opts.category) fields.category_id = opts.category;
-      if (opts.crawler !== undefined) fields.crawler = opts.crawler;
-      const result = await client.updateFeed(feedId, fields);
-      emit(result, { json: jsonOut(), message: `✓ Updated feed ${feedId}` });
-    });
+  const feedUpdate = feeds.command("update").description("Update feed settings.")
+    .argument("<feed_id>", "Feed ID.", idParser);
+  addFeedFieldOptions(feedUpdate, true);
+  feedUpdate.action(async (feedId: number, opts: FeedFieldOpts) => {
+    const fields = await resolveFeedFields(opts);
+    if (Object.keys(fields).length === 0) {
+      throw new UsageError("Nothing to update: pass at least one feed field option");
+    }
+    const client = await getClient();
+    const result = await client.updateFeed(feedId, fields);
+    emit(result, { json: jsonOut(), message: `✓ Updated feed ${feedId}` });
+  });
 
   feeds
     .command("refresh")
     .description("Refresh feed(s).")
-    .argument("[feed_id]", "Feed ID (optional).", intParser())
+    .argument("[feed_id]", "Feed ID (optional).", idParser)
     .option("--all", "Refresh all feeds.")
     .option("--force", "Bypass HTTP cache and reprocess stored entries (Miniflux >= 2.3.5).")
     .action(async (feedId: number | undefined, opts: { all?: boolean; force?: boolean }) => {
       if (opts.all) {
-        if (feedId !== undefined) throw new CliError("--all cannot be combined with a feed_id");
-        if (opts.force) throw new CliError("--force is only supported for a single feed refresh");
+        if (feedId !== undefined) throw new UsageError("--all cannot be combined with a feed_id");
+        if (opts.force) throw new UsageError("--force is only supported for a single feed refresh");
         const client = await getClient();
         const result = await client.refreshAllFeeds();
         emit(result, { json: jsonOut(), message: "✓ Refreshed all feeds" });
@@ -312,14 +924,14 @@ export async function runCli(argv: string[]): Promise<number> {
           message: `✓ Refreshed feed ${feedId}` + (opts.force ? " (forced)" : ""),
         });
       } else {
-        throw new CliError("Specify feed_id or use --all");
+        throw new UsageError("Specify feed_id or use --all");
       }
     });
 
   feeds
     .command("delete")
     .description("Delete a feed.")
-    .argument("<feed_id>", "Feed ID.", intParser())
+    .argument("<feed_id>", "Feed ID.", idParser)
     .option("--force", "Force delete without confirmation.")
     .action(async (feedId: number, opts: { force?: boolean }) => {
       if (!opts.force && jsonOut()) {
@@ -334,7 +946,7 @@ export async function runCli(argv: string[]): Promise<number> {
   feeds
     .command("mark-read")
     .description("Mark all entries in feed as read.")
-    .argument("<feed_id>", "Feed ID.", intParser())
+    .argument("<feed_id>", "Feed ID.", idParser)
     .action(async (feedId: number) => {
       const client = await getClient();
       const result = await client.markFeedEntriesRead(feedId);
@@ -344,100 +956,162 @@ export async function runCli(argv: string[]): Promise<number> {
   feeds
     .command("icon")
     .description("Get feed icon.")
-    .argument("<feed_id>", "Feed ID.", intParser())
+    .argument("<feed_id>", "Feed ID.", idParser)
     .action(async (feedId: number) => {
       const client = await getClient();
       emit(await client.getFeedIcon(feedId), { json: jsonOut() });
     });
 
+  feeds
+    .command("import-entry")
+    .description("Import an external URL as an entry of an existing feed.")
+    .argument("<feed_id>", "Feed ID.", idParser)
+    .argument("<url>", "Entry URL.")
+    .option("--title <title>", "Entry title (defaults to the URL).")
+    .option("--content <html>", "Entry content as HTML.")
+    .option("--content-file <path>", "Read entry content as HTML from a file, or '-' for stdin.")
+    .option("--author <author>", "Entry author.")
+    .option("--comments-url <url>", "Comments URL.")
+    .option("--published-at <ts>", "Publication Unix timestamp in seconds.", intParser(0))
+    .option("--status <status>", "Entry status.", choiceParser(["read", "unread"]))
+    .option("--starred", "Mark the imported entry as starred.")
+    .option("--tag <tag>", "Entry tag (repeatable).", collectText, [])
+    .option("--external-id <id>", "Deduplication key (defaults to the URL).")
+    .action(
+      async (
+        feedId: number,
+        url: string,
+        opts: {
+          title?: string;
+          content?: string;
+          contentFile?: string;
+          author?: string;
+          commentsUrl?: string;
+          publishedAt?: number;
+          status?: string;
+          starred?: boolean;
+          tag: string[];
+          externalId?: string;
+        },
+      ) => {
+        if (opts.content !== undefined && opts.contentFile !== undefined) {
+          throw new UsageError("Use either --content or --content-file, not both");
+        }
+        const content =
+          opts.contentFile !== undefined
+            ? await readTextInput(opts.contentFile, "entry content")
+            : opts.content;
+        const fields: Record<string, unknown> = { url };
+        if (opts.title !== undefined) fields["title"] = opts.title;
+        if (content !== undefined) fields["content"] = content;
+        if (opts.author !== undefined) fields["author"] = opts.author;
+        if (opts.commentsUrl !== undefined) fields["comments_url"] = opts.commentsUrl;
+        if (opts.publishedAt !== undefined) fields["published_at"] = opts.publishedAt;
+        if (opts.status !== undefined) fields["status"] = opts.status;
+        if (opts.starred) fields["starred"] = true;
+        if (opts.tag.length > 0) fields["tags"] = opts.tag;
+        if (opts.externalId !== undefined) fields["external_id"] = opts.externalId;
+        const client = await getClient();
+        const result = await client.importFeedEntry(feedId, fields);
+        const entryId = (result as Record<string, unknown> | null | undefined)?.id;
+        emit(result, {
+          json: jsonOut(),
+          message: `✓ Imported entry${entryId === undefined ? "" : `: ${String(entryId)}`}`,
+        });
+      },
+    );
+
   // ========== Entries ==========
 
   const entries = program.command("entries").description("Read and manage articles.");
 
-  entries
-    .command("list")
-    .description("List entries with filters.")
-    .option("--status <status>", "Entry status filter (repeatable).", collectStatus, [])
-    .option("--starred", "Filter starred entries.")
-    .option("--feed <id>", "Filter by feed ID.", intParser())
-    .option("--category <id>", "Filter by category ID.", intParser())
-    .option("--search <query>", "Search query.")
-    .option("--limit <n>", "Max results.", intParser(1), 50)
-    .option("--offset <n>", "Offset for pagination.", intParser(0), 0)
-    .option("--published-after <ts>", "Publication lower bound (Unix timestamp).", intParser(0))
-    .option("--published-before <ts>", "Publication upper bound (Unix timestamp).", intParser(0))
-    .option("--after-entry-id <id>", "Only entries above this ID.", intParser(0))
-    .option("--before-entry-id <id>", "Only entries below this ID.", intParser(0))
+  const entriesList = entries.command("list").description("List entries with filters.");
+  addEntryFilterOptions(entriesList);
+  entriesList
+    .option("--limit <n>", "Max results per page (1-1000).", intParser(1, 1000))
+    .option("--offset <n>", "Offset for pagination.", intParser(0))
+    .option("--all", "Fetch all matching entries by paging (bounded by --max-items).")
+    .option("--max-items <n>", "Maximum entries to collect with --all (default 1000).", intParser(1))
     .option("--with-total", "JSON object with total, limit, offset and entries.")
     .option("--metadata-only", "Omit article body and attachments.")
-    .addOption(
-      new Option("--order <field>", "Sort field.")
-        .choices(["id", "status", "published_at", "category_title", "category_id"])
-        .default("published_at"),
-    )
-    .addOption(new Option("--direction <dir>", "Sort direction.").choices(["asc", "desc"]).default("desc"))
+    .option("--fields <fields>", "Comma-separated client-side entry fields to include.")
+    .option("--raw", "Output raw API entries (no Markdown conversion, full feed).")
+    .option("--no-markdown", "Keep HTML content instead of converting it to Markdown.")
+    .option("--full-feed", "Keep the full nested feed object.")
     .action(
       async (
-        opts: {
-          status?: string[];
-          starred?: boolean;
-          feed?: number;
-          category?: number;
-          search?: string;
-          limit: number;
-          offset: number;
-          order: string;
-          direction: string;
-          publishedAfter?: number;
-          publishedBefore?: number;
-          afterEntryId?: number;
-          beforeEntryId?: number;
+        opts: EntryFilterOpts & {
           withTotal?: boolean;
           metadataOnly?: boolean;
+          fields?: string;
+          all?: boolean;
+          maxItems?: number;
+          raw?: boolean;
+          markdown?: boolean;
+          fullFeed?: boolean;
         },
       ) => {
+        if (opts.metadataOnly && opts.fields !== undefined) {
+          throw new UsageError("Use either --metadata-only or --fields, not both");
+        }
+        if (opts.maxItems !== undefined && !opts.all) {
+          throw new UsageError("--max-items requires --all");
+        }
+        const projectFields =
+          opts.fields !== undefined ? parseEntryFields(opts.fields) : null;
+        const limit = opts.limit ?? 50;
+        const offset = opts.offset ?? 0;
+        const filters = buildEntryFilters({
+          ...opts,
+          limit,
+          offset,
+          order: opts.order ?? "published_at",
+          direction: opts.direction ?? "desc",
+        });
+        validateEntryFilterBounds(filters);
         const json = jsonOut();
-        if (
-          opts.publishedAfter !== undefined &&
-          opts.publishedBefore !== undefined &&
-          opts.publishedAfter >= opts.publishedBefore
-        ) {
-          throw new UsageError("--published-after must be earlier than --published-before");
-        }
-        if (
-          opts.afterEntryId !== undefined &&
-          opts.beforeEntryId !== undefined &&
-          opts.afterEntryId >= opts.beforeEntryId
-        ) {
-          throw new UsageError("--after-entry-id must be below --before-entry-id");
-        }
         const client = await getClient();
-        const filters: Record<string, unknown> = {
-          limit: opts.limit,
-          offset: opts.offset,
-          order: opts.order,
-          direction: opts.direction,
-          published_after: opts.publishedAfter ?? null,
-          published_before: opts.publishedBefore ?? null,
-          after_entry_id: opts.afterEntryId ?? null,
-          before_entry_id: opts.beforeEntryId ?? null,
-        };
-        if (opts.status && opts.status.length > 0) filters.status = opts.status;
-        if (opts.starred) filters.starred = true;
-        if (opts.feed) filters.feed_id = opts.feed;
-        if (opts.category) filters.category_id = opts.category;
-        if (opts.search) filters.search = opts.search;
-
-        const result = (await client.getEntries(filters)) as Record<string, unknown>;
-        const rawEntries = asArray(result?.entries);
-        const total = (result as Record<string, unknown> | null | undefined)?.total ?? 0;
+        let rawEntries: Record<string, unknown>[] = [];
+        let total = 0;
+        if (opts.all) {
+          const maxItems = opts.maxItems ?? 1000;
+          let currentOffset = offset;
+          while (rawEntries.length < maxItems) {
+            const pageSize = Math.min(limit, maxItems - rawEntries.length);
+            const result = (await client.getEntries({
+              ...filters,
+              limit: pageSize,
+              offset: currentOffset,
+            })) as Record<string, unknown>;
+            const entries = asArray(result?.entries);
+            const pageTotal = Number(result?.total ?? 0);
+            if (Number.isFinite(pageTotal)) total = pageTotal;
+            rawEntries.push(...entries);
+            currentOffset += entries.length;
+            if (
+              entries.length === 0 ||
+              entries.length < pageSize ||
+              (total > 0 && rawEntries.length >= total)
+            ) {
+              break;
+            }
+          }
+        } else {
+          const result = (await client.getEntries(filters)) as Record<string, unknown>;
+          rawEntries = asArray(result?.entries);
+          const pageTotal = Number(result?.total ?? 0);
+          if (Number.isFinite(pageTotal)) total = pageTotal;
+        }
 
         if (json) {
           let list = rawEntries;
           if (opts.metadataOnly) list = rawEntries.map(pickMetadataFields);
-          const optimized = list.map((entry) => optimizeEntry(entry));
+          if (projectFields !== null) {
+            list = list.map((entry) => projectEntryFields(entry, projectFields));
+          }
+          const optimized = list.map((entry) => formatEntry(entry, opts));
           emit(
-            opts.withTotal ? { total, limit: opts.limit, offset: opts.offset, entries: optimized } : optimized,
+            opts.withTotal ? { total, limit, offset, entries: optimized } : optimized,
             { json },
           );
           return;
@@ -462,57 +1136,112 @@ export async function runCli(argv: string[]): Promise<number> {
   entries
     .command("get")
     .description("Get entry details.")
-    .argument("<entry_id>", "Entry ID.", intParser())
+    .argument("<entry_id>", "Entry ID.", idParser)
     .option("--fetch-content", "Fetch original article content.")
-    .action(async (entryId: number, opts: { fetchContent?: boolean }) => {
-      const client = await getClient();
-      const entry = (await client.getEntry(entryId)) as Record<string, unknown>;
-      if (opts.fetchContent) {
-        const content = (await client.fetchEntryContent(entryId)) as Record<string, unknown> | null;
-        entry.original_content = content?.content ?? "";
-      }
-      emit(optimizeEntry(entry), { json: jsonOut() });
+    .option("--update-content", "With --fetch-content, save fetched content to the entry.")
+    .option("--fields <fields>", "Comma-separated client-side entry fields to include.")
+    .option("--raw", "Output the raw API entry (no Markdown conversion, full feed).")
+    .option("--no-markdown", "Keep HTML content instead of converting it to Markdown.")
+    .option("--full-feed", "Keep the full nested feed object.")
+    .action(
+      async (
+        entryId: number,
+        opts: {
+          fetchContent?: boolean;
+          updateContent?: boolean;
+          fields?: string;
+          raw?: boolean;
+          markdown?: boolean;
+          fullFeed?: boolean;
+        },
+      ) => {
+        if (opts.updateContent && !opts.fetchContent) {
+          throw new UsageError("--update-content requires --fetch-content");
+        }
+        const projectFields =
+          opts.fields !== undefined ? parseEntryFields(opts.fields) : null;
+        const client = await getClient();
+        const entry = (await client.getEntry(entryId)) as Record<string, unknown>;
+        if (opts.fetchContent) {
+          const fetched = (await client.fetchEntryContent(entryId, Boolean(opts.updateContent))) as
+            | Record<string, unknown>
+            | null;
+          const content = typeof fetched?.content === "string" ? fetched.content : "";
+          entry.original_content = content;
+          if (fetched?.reading_time !== undefined && fetched?.reading_time !== null) {
+            entry.reading_time = fetched.reading_time;
+          }
+          if (opts.updateContent) {
+            entry.content = content;
+          }
+        }
+        const selected =
+          projectFields !== null ? projectEntryFields(entry, projectFields) : entry;
+        emit(formatEntry(selected, opts), { json: jsonOut() });
     });
 
-  entries
-    .command("ids")
-    .description("Get entry IDs matching filters (Miniflux >= 2.3.2).")
-    .option("--status <status>", "Entry status filter.", choiceParser(["read", "unread"]))
-    .option("--starred", "Filter starred entries.")
-    .option("--limit <n>", "Max results (up to 10000).", intParser())
-    .option("--offset <n>", "Offset for pagination.", intParser())
-    .action(async (opts: { status?: string; starred?: boolean; limit?: number; offset?: number }) => {
+  const entriesIds = entries.command("ids")
+    .description("Get entry IDs matching filters (Miniflux >= 2.3.2).");
+  addEntryFilterOptions(entriesIds);
+  entriesIds
+    .option("--limit <n>", "Max results (1-10000, default 10000).", intParser(1, 10000))
+    .option("--offset <n>", "Offset for pagination.", intParser(0))
+    .option("--with-total", "JSON object with total and entry_ids.")
+    .action(async (opts: EntryFilterOpts & { withTotal?: boolean }) => {
+      const filters = buildEntryFilters(opts);
+      validateEntryFilterBounds(filters);
       const client = await getClient();
-      const result = await client.getEntryIds({
-        status: opts.status ?? undefined,
-        starred: opts.starred ? true : undefined,
-        offset: opts.offset ?? undefined,
-        limit: opts.limit ?? undefined,
-      });
-      emit(result, { json: jsonOut() });
+      const result = await client.getEntryIds(filters);
+      if (Array.isArray(result)) {
+        emit(
+          opts.withTotal ? { total: result.length, entry_ids: result } : result,
+          { json: jsonOut() },
+        );
+        return;
+      }
+      const record = result as Record<string, unknown>;
+      const ids = Array.isArray(record.entry_ids) ? record.entry_ids : [];
+      emit(opts.withTotal ? record : ids, { json: jsonOut() });
     });
 
   entries
     .command("mark")
-    .description("Mark entries as read/unread.")
+    .description("Mark entries as read/unread and/or starred/unstarred.")
     .argument("<entry_ids...>", "Entry IDs.")
-    .requiredOption("--status <status>", "New status.", choiceParser(["read", "unread"]))
-    .action(async (rawEntryIds: string[], opts: { status: string }) => {
-      const entryIds = rawEntryIds.map((value) => {
-        if (!/^-?\d+$/.test(value)) {
-          throw new UsageError(`'${value}' is not a valid integer`);
+    .option("--status <status>", "New status.", choiceParser(["read", "unread"]))
+    .option("--starred", "Set starred to true.")
+    .option("--no-starred", "Set starred to false.")
+    .action(
+      async (
+        rawEntryIds: string[],
+        opts: { status?: string; starred?: boolean },
+      ) => {
+        if (opts.status === undefined && opts.starred === undefined) {
+          throw new UsageError("Specify --status and/or --starred/--no-starred");
         }
-        return Number(value);
-      });
-      const client = await getClient();
-      const result = await client.updateEntries(entryIds, opts.status);
-      emit(result, { json: jsonOut(), message: `✓ Marked ${entryIds.length} entries as ${opts.status}` });
-    });
+        const entryIds = rawEntryIds.map((value) => {
+          if (!/^\d+$/.test(value) || Number(value) <= 0) {
+            throw new UsageError(`'${value}' is not a valid entry ID`);
+          }
+          return Number(value);
+        });
+        const changes: { status?: string; starred?: boolean } = {};
+        if (opts.status !== undefined) changes.status = opts.status;
+        if (opts.starred !== undefined) changes.starred = opts.starred;
+        const client = await getClient();
+        const result = await client.updateEntries(entryIds, changes);
+        const message =
+          changes.status !== undefined && changes.starred === undefined
+            ? `✓ Marked ${entryIds.length} entries as ${changes.status}`
+            : `✓ Updated ${entryIds.length} entries`;
+        emit(result, { json: jsonOut(), message });
+      },
+    );
 
   entries
     .command("star")
-    .description("Toggle entry star/bookmark.")
-    .argument("<entry_id>", "Entry ID.", intParser())
+    .description("Toggle (star/unstar) an entry.")
+    .argument("<entry_id>", "Entry ID.", idParser)
     .action(async (entryId: number) => {
       const client = await getClient();
       const result = await client.toggleBookmark(entryId);
@@ -522,29 +1251,78 @@ export async function runCli(argv: string[]): Promise<number> {
   entries
     .command("update")
     .description("Update entry title or content.")
-    .argument("<entry_id>", "Entry ID.", intParser())
+    .argument("<entry_id>", "Entry ID.", idParser)
     .option("--title <title>", "New title.")
     .option("--content <content>", "New content.")
-    .action(async (entryId: number, opts: { title?: string; content?: string }) => {
+    .option("--content-file <path>", "Read new content from a file, or '-' for stdin.")
+    .option("--raw", "Output the raw API entry (no Markdown conversion, full feed).")
+    .option("--no-markdown", "Keep HTML content instead of converting it to Markdown.")
+    .option("--full-feed", "Keep the full nested feed object.")
+    .action(async (entryId: number, opts: {
+      title?: string;
+      content?: string;
+      contentFile?: string;
+      raw?: boolean;
+      markdown?: boolean;
+      fullFeed?: boolean;
+    }) => {
+      if (opts.content !== undefined && opts.contentFile !== undefined) {
+        throw new UsageError("Use either --content or --content-file, not both");
+      }
+      const content =
+        opts.contentFile !== undefined
+          ? await readTextInput(opts.contentFile, "entry content")
+          : opts.content;
+      if (opts.title === undefined && content === undefined) {
+        throw new UsageError("Nothing to update: pass --title and/or --content");
+      }
+      if (opts.title === "" || content === "") {
+        throw new UsageError("--title and --content cannot be empty strings");
+      }
       const changes: { title?: string; content?: string } = {};
       if (opts.title !== undefined) changes.title = opts.title;
-      if (opts.content !== undefined) changes.content = opts.content;
-      if (changes.title === undefined && changes.content === undefined) {
-        throw new CliError("Nothing to update: pass --title and/or --content");
-      }
+      if (content !== undefined) changes.content = content;
       const client = await getClient();
-      const result = await client.updateEntry(entryId, changes);
-      emit(result, { json: jsonOut(), message: `✓ Updated entry ${entryId}` });
+      const result = (await client.updateEntry(entryId, changes)) as Record<string, unknown>;
+      emit(formatEntry(result, opts), { json: jsonOut(), message: `✓ Updated entry ${entryId}` });
     });
 
   entries
     .command("save")
     .description("Save entry to third-party integrations.")
-    .argument("<entry_id>", "Entry ID.", intParser())
+    .argument("<entry_id>", "Entry ID.", idParser)
     .action(async (entryId: number) => {
       const client = await getClient();
       const result = await client.saveEntry(entryId);
       emit(result, { json: jsonOut(), message: `✓ Saved entry ${entryId}` });
+    });
+
+  entries
+    .command("share")
+    .description("Create a public share link for an entry.")
+    .argument("<entry_id>", "Entry ID.", idParser)
+    .action(async (entryId: number) => {
+      const client = await getClient();
+      const result = await client.shareEntry(entryId);
+      const shareCode = result?.share_code;
+      const output =
+        typeof shareCode === "string" && shareCode
+          ? {
+              ...result,
+              share_url: `${client.config.url}/share/${encodeURIComponent(shareCode)}`,
+            }
+          : result;
+      emit(output, { json: jsonOut(), message: `✓ Shared entry ${entryId}` });
+    });
+
+  entries
+    .command("unshare")
+    .description("Remove the public share link from an entry.")
+    .argument("<entry_id>", "Entry ID.", idParser)
+    .action(async (entryId: number) => {
+      const client = await getClient();
+      const result = await client.unshareEntry(entryId);
+      emit(result, { json: jsonOut(), message: `✓ Unshared entry ${entryId}` });
     });
 
   // ========== Categories ==========
@@ -554,43 +1332,77 @@ export async function runCli(argv: string[]): Promise<number> {
   categories
     .command("list")
     .description("List all categories.")
-    .action(async () => {
+    .option("--counts", "Include feed_count and total_unread per category.")
+    .action(async (opts: { counts?: boolean }) => {
       const json = jsonOut();
       const client = await getClient();
-      const list = asArray(await client.getCategories());
+      const list = asArray(await client.getCategories({ counts: Boolean(opts.counts) }));
       if (json) {
         emit(list, { json });
         return;
       }
-      const rows = list.map((c) => [c.id ?? "", trunc(c.title, 40)]);
-      emitTable(["ID", "Title"], rows, `Categories (${list.length})`, { json });
+      const headers = opts.counts
+        ? ["ID", "Title", "Feeds", "Unread"]
+        : ["ID", "Title"];
+      const rows = list.map((c) =>
+        opts.counts
+          ? [c.id ?? "", trunc(c.title, 40), c.feed_count ?? 0, c.total_unread ?? 0]
+          : [c.id ?? "", trunc(c.title, 40)],
+      );
+      emitTable(headers, rows, `Categories (${list.length})`, { json });
     });
 
   categories
     .command("create")
     .description("Create a new category.")
     .argument("<title>", "Category title.")
-    .action(async (title: string) => {
+    .option("--hide-globally", "Hide the category from the global unread list.")
+    .action(async (title: string, opts: { hideGlobally?: boolean }) => {
       const client = await getClient();
-      const result = await client.createCategory(title);
+      const result = await client.createCategory(title, {
+        hideGlobally: opts.hideGlobally,
+      });
       emit(result, { json: jsonOut(), message: `✓ Created category: ${title}` });
     });
 
   categories
     .command("rename")
     .description("Rename a category.")
-    .argument("<category_id>", "Category ID.", intParser())
+    .argument("<category_id>", "Category ID.", idParser)
     .argument("<title>", "New title.")
-    .action(async (categoryId: number, title: string) => {
+    .option("--hide-globally", "Hide the category from the global unread list.")
+    .option("--no-hide-globally", "Show the category in the global unread list.")
+    .action(async (categoryId: number, title: string, opts: { hideGlobally?: boolean }) => {
+      const fields: Record<string, unknown> = { title };
+      if (opts.hideGlobally !== undefined) fields["hide_globally"] = opts.hideGlobally;
       const client = await getClient();
-      const result = await client.updateCategory(categoryId, title);
+      const result = await client.updateCategory(categoryId, fields);
       emit(result, { json: jsonOut(), message: `✓ Renamed category ${categoryId} to '${title}'` });
+    });
+
+  categories
+    .command("update")
+    .description("Update a category title and/or global visibility.")
+    .argument("<category_id>", "Category ID.", idParser)
+    .option("--title <title>", "New title.")
+    .option("--hide-globally", "Hide the category from the global unread list.")
+    .option("--no-hide-globally", "Show the category in the global unread list.")
+    .action(async (categoryId: number, opts: { title?: string; hideGlobally?: boolean }) => {
+      const fields: Record<string, unknown> = {};
+      if (opts.title !== undefined) fields["title"] = opts.title;
+      if (opts.hideGlobally !== undefined) fields["hide_globally"] = opts.hideGlobally;
+      if (Object.keys(fields).length === 0) {
+        throw new UsageError("Nothing to update: pass --title and/or --hide-globally/--no-hide-globally");
+      }
+      const client = await getClient();
+      const result = await client.updateCategory(categoryId, fields);
+      emit(result, { json: jsonOut(), message: `✓ Updated category ${categoryId}` });
     });
 
   categories
     .command("delete")
     .description("Delete a category.")
-    .argument("<category_id>", "Category ID.", intParser())
+    .argument("<category_id>", "Category ID.", idParser)
     .option("--force", "Force delete.")
     .action(async (categoryId: number, opts: { force?: boolean }) => {
       if (!opts.force && jsonOut()) {
@@ -605,7 +1417,7 @@ export async function runCli(argv: string[]): Promise<number> {
   categories
     .command("refresh")
     .description("Refresh all feeds in category.")
-    .argument("<category_id>", "Category ID.", intParser())
+    .argument("<category_id>", "Category ID.", idParser)
     .action(async (categoryId: number) => {
       const client = await getClient();
       const result = await client.refreshCategory(categoryId);
@@ -615,7 +1427,7 @@ export async function runCli(argv: string[]): Promise<number> {
   categories
     .command("mark-read")
     .description("Mark all entries in category as read.")
-    .argument("<category_id>", "Category ID.", intParser())
+    .argument("<category_id>", "Category ID.", idParser)
     .action(async (categoryId: number) => {
       const client = await getClient();
       const result = await client.markCategoryEntriesRead(categoryId);
@@ -646,13 +1458,37 @@ export async function runCli(argv: string[]): Promise<number> {
     .description("Create a new user.")
     .argument("<username>", "Username.")
     .argument("[password]", "Password (prompted if omitted).")
+    .option("--password-file <path>", "Read password from a file, or '-' for stdin.")
     .option("--admin", "Create as admin.")
-    .action(async (username: string, password: string | undefined, opts: { admin?: boolean }) => {
-      if (password === undefined) password = await promptNewPassword();
-      const client = await getClient();
-      const result = await client.createUser(username, password, Boolean(opts.admin));
-      emit(result, { json: jsonOut(), message: `✓ Created user: ${username}` });
-    });
+    .option("--google-id <id>", "Link the account to a Google user.")
+    .option("--openid-connect-id <id>", "Link the account to an OpenID Connect user.")
+    .action(
+      async (
+        username: string,
+        password: string | undefined,
+        opts: {
+          admin?: boolean;
+          googleId?: string;
+          openidConnectId?: string;
+          passwordFile?: string;
+        },
+      ) => {
+        if (password !== undefined && opts.passwordFile !== undefined) {
+          throw new UsageError("Use either the password argument or --password-file, not both");
+        }
+        if (opts.passwordFile !== undefined) {
+          password = await readSecretInput(opts.passwordFile, "password");
+        }
+        if (password === undefined) password = await promptNewPassword();
+        if (password) secrets.push(password);
+        const client = await getClient();
+        const result = await client.createUser(username, password, Boolean(opts.admin), {
+          googleId: opts.googleId,
+          openidConnectId: opts.openidConnectId,
+        });
+        emit(result, { json: jsonOut(), message: `✓ Created user: ${username}` });
+      },
+    );
 
   users
     .command("get")
@@ -663,41 +1499,27 @@ export async function runCli(argv: string[]): Promise<number> {
       emit(await client.getUser(idOrUsername), { json: jsonOut() });
     });
 
-  users
-    .command("update")
-    .description("Update user settings.")
-    .argument("<user_id>", "User ID.", intParser())
-    .option("--username <username>", "New username.")
-    .option("--password <password>", "New password.")
-    .option("--timezone <tz>", "New timezone.")
-    .option("--language <lang>", "New language.")
-    .option("--theme <theme>", "New theme.")
-    .action(
-      async (
-        userId: number,
-        opts: { username?: string; password?: string; timezone?: string; language?: string; theme?: string },
-      ) => {
-        const changes: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries({
-          username: opts.username,
-          password: opts.password,
-          timezone: opts.timezone,
-          language: opts.language,
-          theme: opts.theme,
-        })) {
-          if (value !== undefined && value !== null) changes[key] = value;
-        }
-        if (Object.keys(changes).length === 0) throw new CliError("Nothing to update");
-        const client = await getClient();
-        const result = await client.updateUser(userId, changes);
-        emit(result, { json: jsonOut(), message: `✓ Updated user ${userId}` });
-      },
-    );
+  const userUpdate = users.command("update").description("Update user settings.")
+    .argument("<user_id>", "User ID.", idParser);
+  addUserUpdateOptions(userUpdate);
+  userUpdate.action(async (userId: number, opts: UserUpdateOpts) => {
+    if (opts.password !== undefined && opts.passwordFile !== undefined) {
+      throw new UsageError("Use either --password or --password-file, not both");
+    }
+    const changes = buildUserFields(opts);
+    if (opts.passwordFile !== undefined) {
+      changes["password"] = await readSecretInput(opts.passwordFile, "password");
+    }
+    if (Object.keys(changes).length === 0) throw new UsageError("Nothing to update");
+    const client = await getClient();
+    const result = await client.updateUser(userId, changes);
+    emit(result, { json: jsonOut(), message: `✓ Updated user ${userId}` });
+  });
 
   users
     .command("delete")
     .description("Delete a user.")
-    .argument("<user_id>", "User ID.", intParser())
+    .argument("<user_id>", "User ID.", idParser)
     .option("--force", "Force delete without confirmation.")
     .action(async (userId: number, opts: { force?: boolean }) => {
       if (!opts.force && jsonOut()) {
@@ -711,8 +1533,8 @@ export async function runCli(argv: string[]): Promise<number> {
 
   users
     .command("mark-read")
-    .description("Mark all entries for user as read.")
-    .argument("<user_id>", "User ID.", intParser())
+    .description("Mark all entries for user as read (current user only).")
+    .argument("<user_id>", "User ID.", idParser)
     .action(async (userId: number) => {
       const client = await getClient();
       const result = await client.markUserEntriesRead(userId);
@@ -725,17 +1547,70 @@ export async function runCli(argv: string[]): Promise<number> {
     .command("discover")
     .description("Discover feed subscriptions from a URL.")
     .argument("<url>", "Site URL.")
-    .action(async (url: string) => {
-      const json = jsonOut();
-      const client = await getClient();
-      const list = asArray(await client.discover(url));
-      if (json) {
-        emit(list, { json });
-        return;
-      }
-      const rows = list.map((f) => [trunc(f.title, 30), trunc(f.url, 50), f.type ?? ""]);
-      emitTable(["Title", "URL", "Type"], rows, `Discovered feeds (${list.length})`, { json });
-    });
+    .option("--user-agent <agent>", "User agent sent when fetching the URL.")
+    .option("--cookie <cookie>", "Cookie header sent when fetching the URL.")
+    .option("--cookie-file <path>", "Read cookie header from a file, or '-' for stdin.")
+    .option("--username <username>", "HTTP Basic username.")
+    .option("--password <password>", "HTTP Basic password.")
+    .option("--password-file <path>", "Read HTTP Basic password from a file, or '-' for stdin.")
+    .option("--proxy-url <url>", "Proxy URL.")
+    .option("--fetch-via-proxy", "Use the global HTTP_CLIENT_PROXY.")
+    .option("--no-fetch-via-proxy", "Do not use the global proxy.")
+    .option("--allow-self-signed-certificates", "Allow self-signed TLS certificates.")
+    .option("--no-allow-self-signed-certificates", "Reject self-signed TLS certificates.")
+    .option("--disable-http2", "Disable HTTP/2.")
+    .option("--no-disable-http2", "Enable HTTP/2.")
+    .action(
+      async (
+        url: string,
+        opts: {
+          userAgent?: string;
+          cookie?: string;
+          cookieFile?: string;
+          username?: string;
+          password?: string;
+          passwordFile?: string;
+          proxyUrl?: string;
+          fetchViaProxy?: boolean;
+          allowSelfSignedCertificates?: boolean;
+          disableHttp2?: boolean;
+        },
+      ) => {
+        if (opts.cookie !== undefined && opts.cookieFile !== undefined) {
+          throw new UsageError("Use either --cookie or --cookie-file, not both");
+        }
+        if (opts.password !== undefined && opts.passwordFile !== undefined) {
+          throw new UsageError("Use either --password or --password-file, not both");
+        }
+        if (opts.cookieFile === "-" && opts.passwordFile === "-") {
+          throw new UsageError("Only one option can read from stdin ('-')");
+        }
+        const fields: Record<string, unknown> = {};
+        if (opts.userAgent !== undefined) fields["user_agent"] = opts.userAgent;
+        if (opts.cookieFile !== undefined) {
+          fields["cookie"] = await readSecretInput(opts.cookieFile, "cookie");
+        } else if (opts.cookie !== undefined) fields["cookie"] = opts.cookie;
+        if (opts.username !== undefined) fields["username"] = opts.username;
+        if (opts.passwordFile !== undefined) {
+          fields["password"] = await readSecretInput(opts.passwordFile, "password");
+        } else if (opts.password !== undefined) fields["password"] = opts.password;
+        if (opts.proxyUrl !== undefined) fields["proxy_url"] = opts.proxyUrl;
+        if (opts.fetchViaProxy !== undefined) fields["fetch_via_proxy"] = opts.fetchViaProxy;
+        if (opts.allowSelfSignedCertificates !== undefined) {
+          fields["allow_self_signed_certificates"] = opts.allowSelfSignedCertificates;
+        }
+        if (opts.disableHttp2 !== undefined) fields["disable_http2"] = opts.disableHttp2;
+        const json = jsonOut();
+        const client = await getClient();
+        const list = asArray(await client.discover(url, fields));
+        if (json) {
+          emit(list, { json });
+          return;
+        }
+        const rows = list.map((f) => [trunc(f.title, 30), trunc(f.url, 50), f.type ?? ""]);
+        emitTable(["Title", "URL", "Type"], rows, `Discovered feeds (${list.length})`, { json });
+      },
+    );
 
   // ========== OPML Import/Export ==========
 
@@ -749,26 +1624,23 @@ export async function runCli(argv: string[]): Promise<number> {
       if (opts.output) {
         await fs.writeFile(opts.output, opml, "utf-8");
         emit({ path: opts.output }, { json: jsonOut(), message: `✓ Exported to ${opts.output}` });
+      } else if (jsonOut()) {
+        emit(opml, { json: true });
       } else {
-        // Legacy prints the raw OPML regardless of --json.
         process.stdout.write(opml + "\n");
       }
     });
 
   program
     .command("import")
-    .description("Import feeds from OPML file.")
-    .argument("<file>", "OPML file.")
+    .description("Import feeds from OPML file, or '-' for stdin.")
+    .argument("<file>", "OPML file path, or '-' to read from stdin.")
     .action(async (file: string) => {
-      try {
-        await fs.access(file);
-      } catch {
-        throw new UsageError(`Path '${file}' does not exist`);
-      }
-      const opml = await fs.readFile(file, "utf-8");
+      const opml = await readTextInput(file, "OPML");
       const client = await getClient();
       const result = await client.importOpml(opml);
-      emit(result, { json: jsonOut(), message: `✓ Imported feeds from ${file}` });
+      const source = file === "-" ? "stdin" : file;
+      emit(result, { json: jsonOut(), message: `✓ Imported feeds from ${source}` });
     });
 
   // ========== Counters ==========
@@ -803,7 +1675,7 @@ export async function runCli(argv: string[]): Promise<number> {
   program
     .command("icons")
     .description("Get feed icon by icon ID.")
-    .argument("<icon_id>", "Icon ID.", intParser())
+    .argument("<icon_id>", "Icon ID.", idParser)
     .action(async (iconId: number) => {
       const client = await getClient();
       const icon = await client.getIcon(iconId);
@@ -811,6 +1683,39 @@ export async function runCli(argv: string[]): Promise<number> {
       emit(icon, {
         json: jsonOut(),
         message: `✓ Icon ${iconId}: ${mimeType === undefined ? "unknown" : String(mimeType)}`,
+      });
+    });
+
+  // ========== Enclosures ==========
+
+  const enclosures = program
+    .command("enclosures")
+    .description("Read and update entry enclosures.");
+
+  enclosures
+    .command("get")
+    .description("Get an enclosure by ID.")
+    .argument("<enclosure_id>", "Enclosure ID.", idParser)
+    .action(async (enclosureId: number) => {
+      const client = await getClient();
+      emit(await client.getEnclosure(enclosureId), { json: jsonOut() });
+    });
+
+  enclosures
+    .command("update")
+    .description("Save the playback position of an enclosure.")
+    .argument("<enclosure_id>", "Enclosure ID.", idParser)
+    .requiredOption(
+      "--media-progression <seconds>",
+      "Playback position in seconds (non-negative).",
+      intParser(0),
+    )
+    .action(async (enclosureId: number, opts: { mediaProgression: number }) => {
+      const client = await getClient();
+      const result = await client.updateEnclosure(enclosureId, opts.mediaProgression);
+      emit(result, {
+        json: jsonOut(),
+        message: `✓ Updated enclosure ${enclosureId}: ${opts.mediaProgression}s`,
       });
     });
 
@@ -840,9 +1745,9 @@ export async function runCli(argv: string[]): Promise<number> {
     .argument("<file>", "Config file path.")
     .action(async (file: string) => {
       const rootOpts = program.opts() as RootOpts;
-      if (rootOpts.apiKey !== undefined) {
+      if (rootOpts.apiKey !== undefined || rootOpts.apiKeyFile !== undefined) {
         throw new UsageError(
-          "Use MINIFLUX_API_KEY from a credential provider; config save no longer stores keys",
+          "Use MINIFLUX_API_KEY or --api-key-file from a credential provider; config save no longer stores keys",
         );
       }
       if (!rootOpts.url) {
@@ -854,7 +1759,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
   configCmd
     .command("set")
-    .description("Set environment variables.")
+    .description("Not supported: a standalone CLI cannot modify the parent shell environment.")
     .action(async () => {
       throw new UsageError(
         "config set only affects an explicit REPL session; standalone commands cannot change the parent shell environment",
@@ -898,20 +1803,70 @@ export async function runCli(argv: string[]): Promise<number> {
   apiKeys
     .command("create")
     .description("Create a new API key.")
-    .option("--description <desc>", "Key description.", "")
-    .action(async (opts: { description?: string }) => {
-      const client = await getClient();
-      const result = await client.createApiKey(opts.description ?? "");
-      emit(result, {
-        json: jsonOut(),
-        message: "✓ Created API key (secret hidden; manage credentials in the Miniflux web UI)",
-      });
+    .requiredOption("--description <desc>", "Key description (required by the API).")
+    .option(
+      "--token-file <path>",
+      "Write the returned token to a new file (0600) without printing it.",
+    )
+    .action(async (opts: { description: string; tokenFile?: string }) => {
+      if (opts.description.trim() === "") {
+        throw new UsageError("--description must not be empty");
+      }
+      const tokenFile = opts.tokenFile;
+      let tokenHandle: FileHandle | null = null;
+      if (tokenFile !== undefined) {
+        try {
+          tokenHandle = await fs.open(tokenFile, "wx", 0o600);
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException).code;
+          const detail =
+            code === "EEXIST"
+              ? `Token file already exists: ${tokenFile}`
+              : `Cannot create token file '${tokenFile}': ${e instanceof Error ? e.message : String(e)}`;
+          throw new UsageError(detail);
+        }
+        try {
+          await fs.chmod(tokenFile, 0o600);
+        } catch (e) {
+          if (!(process.platform === "win32" && (e as NodeJS.ErrnoException).code === "EPERM")) {
+            await tokenHandle.close().catch(() => {});
+            await fs.unlink(tokenFile).catch(() => {});
+            throw e;
+          }
+        }
+      }
+      try {
+        const client = await getClient();
+        const result = await client.createApiKey(opts.description);
+        const token = typeof result?.token === "string" ? result.token : "";
+        if (tokenFile !== undefined) {
+          if (!token) throw new Error("API key response did not include a token");
+          if (tokenHandle) {
+            await tokenHandle.writeFile(`${token}\n`, "utf8");
+            await tokenHandle.close();
+            tokenHandle = null;
+          }
+        }
+        const output =
+          tokenFile !== undefined ? { ...result, token_file: tokenFile } : result;
+        emit(output, {
+          json: jsonOut(),
+          message:
+            tokenFile !== undefined
+              ? `✓ Created API key (token written to ${tokenFile})`
+              : "✓ Created API key (secret hidden; manage credentials in the Miniflux web UI)",
+        });
+      } catch (e) {
+        if (tokenHandle) await tokenHandle.close().catch(() => {});
+        if (tokenFile !== undefined) await fs.unlink(tokenFile).catch(() => {});
+        throw e;
+      }
     });
 
   apiKeys
     .command("delete")
     .description("Delete an API key.")
-    .argument("<key_id>", "API key ID.", intParser())
+    .argument("<key_id>", "API key ID.", idParser)
     .action(async (keyId: number) => {
       const client = await getClient();
       const result = await client.deleteApiKey(keyId);

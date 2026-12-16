@@ -21,6 +21,8 @@ const STRIPPED_ENV: Record<string, true> = {
   MINIFLUX_URL: true,
   MINIFLUX_API_KEY: true,
   MINIFLUX_CONFIG: true,
+  MINIFLUX_USERNAME: true,
+  MINIFLUX_PASSWORD: true,
   HTTP_PROXY: true,
   HTTPS_PROXY: true,
   ALL_PROXY: true,
@@ -41,7 +43,7 @@ export interface RecordedRequest {
   json: unknown;
 }
 
-export type Responder = (req: RecordedRequest, res: ServerResponse, index: number) => void;
+export type Responder = (req: RecordedRequest, res: ServerResponse, index: number) => void | boolean;
 
 export interface MockMiniflux {
   url: string;
@@ -89,11 +91,12 @@ export async function startMockMiniflux(respond: Responder = defaultRespond): Pr
         json: body.length > 0 ? tryParseJson(body) : undefined,
       };
       requests.push(req);
+      let ownsResponse = false;
       try {
-        currentRespond(req, res, requests.length - 1);
+        ownsResponse = currentRespond(req, res, requests.length - 1) === false;
       } finally {
         // Safety net so a forgotten write never hangs the client.
-        if (!res.writableEnded) {
+        if (!ownsResponse && !res.writableEnded) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end("{}");
         }

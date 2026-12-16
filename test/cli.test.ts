@@ -688,16 +688,15 @@ test("entries mark/star/save/update/update-empty/update-none", async t => {
   assert.deepEqual(req.json, { title: "T", content: "C" });
 
   const updateEmpty = await runCli(["entries", "update", "5", "--title", "", "--content", ""], env);
-  assert.equal(updateEmpty.code, 0);
-  req = mock.to("/v1/entries/5")[1];
-  assert.deepEqual(req.json, { title: "", content: "" });
+  assert.equal(updateEmpty.code, 2);
+  assert.ok(updateEmpty.stderr.includes("cannot be empty"));
 
   const updateNone = await runCli(["entries", "update", "5", "--json"], env);
-  expectJsonError(updateNone, 1, "Nothing to update: pass --title and/or --content");
+  expectJsonError(updateNone, 2, "Nothing to update: pass --title and/or --content");
   const updateNoneText = await runCli(["entries", "update", "5"], env);
-  assert.equal(updateNoneText.code, 1);
+  assert.equal(updateNoneText.code, 2);
   assert.ok(updateNoneText.stderr.includes("Nothing to update"));
-  assert.equal(mock.to("/v1/entries/5").length, 2, "no extra request for the failed update");
+  assert.equal(mock.to("/v1/entries/5").length, 1, "no extra request for the failed update");
 });
 
 test("entries ids passes status and starred=true only when set", async t => {
@@ -724,18 +723,18 @@ test("entries ids passes status and starred=true only when set", async t => {
 
 // ---------------------------------------------------------------- feeds commands
 
-test("feeds refresh conflicts exit 1 with legacy messages and no request", async t => {
+test("feeds refresh conflicts are usage errors with no request", async t => {
   const { env, mock } = await setup(t);
   const both = await runCli(["feeds", "refresh", "--all", "3"], env);
-  assert.equal(both.code, 1);
+  assert.equal(both.code, 2);
   assert.ok(both.stderr.includes("--all cannot be combined with a feed_id"));
 
   const forcedAll = await runCli(["feeds", "refresh", "--all", "--force"], env);
-  assert.equal(forcedAll.code, 1);
+  assert.equal(forcedAll.code, 2);
   assert.ok(forcedAll.stderr.includes("--force is only supported for a single feed refresh"));
 
   const neither = await runCli(["feeds", "refresh"], env);
-  assert.equal(neither.code, 1);
+  assert.equal(neither.code, 2);
   assert.ok(neither.stderr.includes("Specify feed_id or use --all"));
 
   assert.equal(mock.requests.length, 0);
@@ -921,9 +920,9 @@ test("users get by username, update, no-changes update and mark-read", async t =
   assert.deepEqual(json(req), { username: "u2", timezone: "UTC" });
 
   const none = await runCli(["users", "update", "1", "--json"], env);
-  expectJsonError(none, 1, "Nothing to update");
+  expectJsonError(none, 2, "Nothing to update");
   const noneText = await runCli(["users", "update", "1"], env);
-  assert.equal(noneText.code, 1);
+  assert.equal(noneText.code, 2);
   assert.equal(mock.to("/v1/users/1").length, 1);
 
   const mark = await runCli(["users", "mark-read", "4"], env);
@@ -954,7 +953,8 @@ test("export writes a file with -o and prints raw OPML otherwise", async t => {
   assert.equal(raw.stdout, `${OPML}\n`);
 
   const rawJson = await runCli(["export", "--json"], env);
-  assert.equal(rawJson.stdout, `${OPML}\n`);
+  assert.equal(rawJson.stdout, `${JSON.stringify(OPML)}\n`);
+  assert.equal(jsonOut(rawJson), OPML);
 });
 
 test("import posts the file content raw; missing file is a usage error", async t => {
@@ -1043,4 +1043,1055 @@ test("api-keys create redacts the token; list uses header-keyed rows; delete hit
   assert.equal(deleted.code, 0);
   assert.ok(deleted.stdout.includes("✓ Deleted API key 3"));
   assert.equal(mock.to("/v1/api-keys/3")[0].method, "DELETE");
+});
+
+// ---------------------------------------------------------------- official API coverage
+
+test("entries list supports the full official filter set and validates bounds", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.path === "/v1/entries") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ total: 0, entries: [] }));
+    }
+  });
+
+  const run = await runCli(
+    [
+      "entries", "list", "--json",
+      "--status", "read", "--status", "unread",
+      "--tags", "news", "--tags", "tech",
+      "--globally-visible", "--no-starred",
+      "--after", "100", "--before", "200",
+      "--changed-after", "10", "--changed-before", "20",
+      "--order", "changed_at", "--direction", "asc",
+      "--limit", "1000", "--offset", "5",
+    ],
+    env,
+  );
+  assert.equal(run.code, 0);
+  const req = mock.to("/v1/entries")[0];
+  assert.deepEqual(req.query.getAll("status"), ["read", "unread"]);
+  assert.deepEqual(req.query.getAll("tags"), ["news", "tech"]);
+  assert.equal(req.query.get("globally_visible"), "true");
+  assert.equal(req.query.get("starred"), "false");
+  assert.equal(req.query.get("published_after"), "100");
+  assert.equal(req.query.get("published_before"), "200");
+  assert.equal(req.query.get("changed_after"), "10");
+  assert.equal(req.query.get("changed_before"), "20");
+  assert.equal(req.query.get("order"), "changed_at");
+  assert.equal(req.query.get("direction"), "asc");
+  assert.equal(req.query.get("limit"), "1000");
+  assert.equal(req.query.get("offset"), "5");
+
+  const invalidCases: string[][] = [
+    ["entries", "list", "--limit", "1001", "--json"],
+    ["entries", "list", "--feed", "0", "--json"],
+    ["entries", "list", "--changed-after", "20", "--changed-before", "20", "--json"],
+    ["entries", "list", "--after", "100", "--published-after", "100", "--json"],
+  ];
+  for (const args of invalidCases) {
+    const bad = await runCli(args, env);
+    assert.equal(bad.code, 2, `expected usage error for ${args.join(" ")}`);
+    assert.equal(typeof (jsonOut(bad) as Record<string, unknown>).error_message, "string");
+  }
+  assert.equal(mock.to("/v1/entries").length, 1);
+});
+
+test("entries ids supports the shared filters and enforces API range limits", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.path === "/v1/entries/ids") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ total: 0, entry_ids: [] }));
+    }
+  });
+
+  const run = await runCli(
+    [
+      "entries", "ids", "--json",
+      "--status", "read", "--status", "unread",
+      "--feed", "3", "--category", "2",
+      "--tags", "a", "--tags", "b",
+      "--globally-visible", "--no-starred",
+      "--after-entry-id", "1", "--before-entry-id", "9",
+      "--changed-after", "5", "--changed-before", "9",
+      "--order", "id", "--direction", "asc",
+      "--limit", "10000", "--offset", "1",
+    ],
+    env,
+  );
+  assert.equal(run.code, 0);
+  const req = mock.to("/v1/entries/ids")[0];
+  assert.deepEqual(req.query.getAll("status"), ["read", "unread"]);
+  assert.equal(req.query.get("feed_id"), "3");
+  assert.equal(req.query.get("category_id"), "2");
+  assert.deepEqual(req.query.getAll("tags"), ["a", "b"]);
+  assert.equal(req.query.get("globally_visible"), "true");
+  assert.equal(req.query.get("starred"), "false");
+  assert.equal(req.query.get("after_entry_id"), "1");
+  assert.equal(req.query.get("before_entry_id"), "9");
+  assert.equal(req.query.get("changed_after"), "5");
+  assert.equal(req.query.get("changed_before"), "9");
+  assert.equal(req.query.get("order"), "id");
+  assert.equal(req.query.get("direction"), "asc");
+  assert.equal(req.query.get("limit"), "10000");
+  assert.equal(req.query.get("offset"), "1");
+
+  const bad = await runCli(["entries", "ids", "--limit", "10001", "--json"], env);
+  assert.equal(bad.code, 2);
+  assert.equal(mock.to("/v1/entries/ids").length, 1);
+});
+
+test("entries mark supports explicit starred states and requires a change", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    res.writeHead(204);
+    res.end();
+  });
+
+  const starred = await runCli(["entries", "mark", "1", "2", "--no-starred", "--json"], env);
+  assert.equal(starred.code, 0);
+  assert.deepEqual(jsonOut(starred), { status: "success" });
+  assert.deepEqual(json(mock.to("/v1/entries")[0]), {
+    entry_ids: [1, 2],
+    starred: false,
+  });
+
+  const both = await runCli(
+    ["entries", "mark", "3", "--status", "read", "--starred", "--json"],
+    env,
+  );
+  assert.equal(both.code, 0);
+  assert.deepEqual(json(mock.to("/v1/entries")[1]), {
+    entry_ids: [3],
+    status: "read",
+    starred: true,
+  });
+
+  const missing = await runCli(["entries", "mark", "1", "--json"], env);
+  expectJsonError(missing, 2, "Specify --status");
+  const badId = await runCli(["entries", "mark", "0", "--status", "read", "--json"], env);
+  expectJsonError(badId, 2, "not a valid entry ID");
+  assert.equal(mock.to("/v1/entries").length, 2);
+});
+
+test("entries get --update-content persists fetched content and reports reading time", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.path === "/v1/entries/9") {
+      res.end(JSON.stringify({ id: 9, content: "<p>stored</p>" }));
+    } else if (req.path === "/v1/entries/9/fetch-content") {
+      res.end(JSON.stringify({ content: "<h1>Fetched</h1>", reading_time: 4 }));
+    }
+  });
+
+  const run = await runCli(
+    ["entries", "get", "9", "--fetch-content", "--update-content", "--json"],
+    env,
+  );
+  assert.equal(run.code, 0);
+  const entry = jsonOut(run) as Record<string, unknown>;
+  assert.equal(entry.content, "# Fetched");
+  assert.equal(entry.original_content, "# Fetched");
+  assert.equal(entry.reading_time, 4);
+  assert.equal(
+    mock.to("/v1/entries/9/fetch-content")[0].query.get("update_content"),
+    "true",
+  );
+
+  const bad = await runCli(["entries", "get", "9", "--update-content", "--json"], env);
+  expectJsonError(bad, 2, "requires --fetch-content");
+  assert.equal(mock.to("/v1/entries/9/fetch-content").length, 1);
+});
+
+test("entries share and unshare call the share endpoints", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.method === "POST") {
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ share_code: "abc123" }));
+    } else {
+      res.writeHead(204);
+      res.end();
+    }
+  });
+
+  const shared = await runCli(["entries", "share", "7", "--json"], env);
+  assert.equal(shared.code, 0);
+  assert.deepEqual(jsonOut(shared), {
+    share_code: "abc123",
+    share_url: `${mock.url}/share/abc123`,
+  });
+  assert.equal(mock.to("/v1/entries/7/share")[0].method, "POST");
+
+  const unshared = await runCli(["entries", "unshare", "7", "--json"], env);
+  assert.equal(unshared.code, 0);
+  assert.equal(mock.to("/v1/entries/7/share")[1].method, "DELETE");
+});
+
+test("feeds add/update expose documented fields and import-entry creates entries", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.path === "/v1/feeds" && req.method === "POST") {
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ feed_id: 1 }));
+    } else if (req.path === "/v1/feeds/1" && req.method === "PUT") {
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: 1, title: "T" }));
+    } else if (req.path === "/v1/feeds/1/entries/import") {
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: 99 }));
+    } else {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    }
+  });
+
+  const added = await runCli(
+    [
+      "feeds", "add", "http://example.com/feed.xml", "--json",
+      "--category", "2", "--crawler", "--user-agent", "UA", "--cookie", "C=1",
+      "--username", "u", "--password", "p", "--proxy-url", "http://proxy:8",
+      "--fetch-via-proxy", "--allow-self-signed-certificates", "--disable-http2",
+      "--ignore-http-cache", "--disabled", "--no-media-player", "--hide-globally",
+      "--ignore-entry-updates", "--scraper-rules", "S", "--rewrite-rules", "R",
+      "--urlrewrite-rules", "U", "--blocklist-rules", "B", "--keeplist-rules", "K",
+      "--block-filter-entry-rules", "BF", "--keep-filter-entry-rules", "KF",
+    ],
+    env,
+  );
+  assert.equal(added.code, 0);
+  assert.deepEqual(json(mock.to("/v1/feeds")[0]), {
+    feed_url: "http://example.com/feed.xml",
+    category_id: 2,
+    crawler: true,
+    user_agent: "UA",
+    cookie: "C=1",
+    username: "u",
+    password: "p",
+    proxy_url: "http://proxy:8",
+    fetch_via_proxy: true,
+    allow_self_signed_certificates: true,
+    disable_http2: true,
+    ignore_http_cache: true,
+    disabled: true,
+    no_media_player: true,
+    hide_globally: true,
+    ignore_entry_updates: true,
+    scraper_rules: "S",
+    rewrite_rules: "R",
+    urlrewrite_rules: "U",
+    blocklist_rules: "B",
+    keeplist_rules: "K",
+    block_filter_entry_rules: "BF",
+    keep_filter_entry_rules: "KF",
+  });
+
+  const updated = await runCli(
+    [
+      "feeds", "update", "1", "--json",
+      "--title", "T", "--feed-url", "http://example.com/f2.xml",
+      "--site-url", "http://example.com", "--description", "D",
+      "--no-crawler", "--no-hide-globally", "--media-player", "--no-disabled",
+    ],
+    env,
+  );
+  assert.equal(updated.code, 0);
+  assert.deepEqual(json(mock.to("/v1/feeds/1")[0]), {
+    title: "T",
+    feed_url: "http://example.com/f2.xml",
+    site_url: "http://example.com",
+    description: "D",
+    crawler: false,
+    hide_globally: false,
+    no_media_player: false,
+    disabled: false,
+  });
+
+  const nothing = await runCli(["feeds", "update", "1", "--json"], env);
+  expectJsonError(nothing, 2, "Nothing to update");
+
+  const imported = await runCli(
+    [
+      "feeds", "import-entry", "1", "http://example.com/a", "--json",
+      "--title", "Article",
+      "--content", "<p>Body</p>", "--author", "Alice",
+      "--comments-url", "http://example.com/c", "--published-at", "100",
+      "--status", "unread", "--starred", "--tag", "saved", "--tag", "later",
+      "--external-id", "ext-1",
+    ],
+    env,
+  );
+  assert.equal(imported.code, 0);
+  assert.deepEqual(jsonOut(imported), { id: 99 });
+  const importReq = mock.to("/v1/feeds/1/entries/import")[0];
+  assert.equal(importReq.method, "POST");
+  assert.deepEqual(json(importReq), {
+    url: "http://example.com/a",
+    title: "Article",
+    content: "<p>Body</p>",
+    author: "Alice",
+    comments_url: "http://example.com/c",
+    published_at: 100,
+    status: "unread",
+    starred: true,
+    tags: ["saved", "later"],
+    external_id: "ext-1",
+  });
+  assert.equal(mock.to("/v1/feeds/1").length, 1);
+});
+
+test("categories counts, hide_globally on create/rename/update", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.method === "GET") {
+      res.end(JSON.stringify([{ id: 2, title: "News", feed_count: 1, total_unread: 3 }]));
+    } else {
+      res.end(JSON.stringify({ id: 2, title: "News" }));
+    }
+  });
+
+  const list = await runCli(["categories", "list", "--counts", "--json"], env);
+  assert.equal(list.code, 0);
+  assert.equal(mock.to("/v1/categories")[0].query.get("counts"), "true");
+  assert.deepEqual(jsonOut(list), [
+    { id: 2, title: "News", feed_count: 1, total_unread: 3 },
+  ]);
+
+  const created = await runCli(
+    ["categories", "create", "News", "--hide-globally", "--json"],
+    env,
+  );
+  assert.equal(created.code, 0);
+  assert.deepEqual(json(mock.to("/v1/categories").find((r) => r.method === "POST")!), {
+    title: "News",
+    hide_globally: true,
+  });
+
+  const renamed = await runCli(
+    ["categories", "rename", "2", "World", "--no-hide-globally", "--json"],
+    env,
+  );
+  assert.equal(renamed.code, 0);
+  assert.deepEqual(json(mock.to("/v1/categories/2")[0]), {
+    title: "World",
+    hide_globally: false,
+  });
+
+  const updated = await runCli(
+    ["categories", "update", "2", "--hide-globally", "--json"],
+    env,
+  );
+  assert.equal(updated.code, 0);
+  assert.deepEqual(json(mock.to("/v1/categories/2")[1]), { hide_globally: true });
+
+  const none = await runCli(["categories", "update", "2", "--json"], env);
+  expectJsonError(none, 2, "Nothing to update");
+  assert.equal(mock.to("/v1/categories/2").length, 2);
+});
+
+test("users update exposes documented settings and validates options", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    res.writeHead(201, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: 1, username: "admin" }));
+  });
+
+  const run = await runCli(
+    [
+      "users", "update", "1", "--json",
+      "--admin", "--theme", "dark_serif", "--language", "en_US", "--timezone", "UTC",
+      "--entry-sorting-direction", "desc", "--entry-sorting-order", "created_at",
+      "--entries-per-page", "50", "--categories-sorting-order", "alphabetical",
+      "--default-home-page", "unread", "--display-mode", "standalone",
+      "--gesture-nav", "tap", "--default-reading-speed", "250", "--cjk-reading-speed", "500",
+      "--media-playback-rate", "1.5", "--external-font-hosts", "fonts.example.com",
+      "--block-filter-entry-rules", "block", "--keep-filter-entry-rules", "keep",
+      "--stylesheet", "body{}", "--custom-js", "void 0",
+      "--mark-read-on-view", "--no-mark-read-on-media-player-completion",
+      "--always-open-external-links", "--no-open-external-links-in-new-tab",
+      "--keyboard-shortcuts", "--show-reading-time", "--no-entry-swipe",
+    ],
+    env,
+  );
+  assert.equal(run.code, 0);
+  assert.deepEqual(json(mock.to("/v1/users/1")[0]), {
+    is_admin: true,
+    theme: "dark_serif",
+    language: "en_US",
+    timezone: "UTC",
+    entry_sorting_direction: "desc",
+    entry_sorting_order: "created_at",
+    entries_per_page: 50,
+    categories_sorting_order: "alphabetical",
+    default_home_page: "unread",
+    display_mode: "standalone",
+    gesture_nav: "tap",
+    default_reading_speed: 250,
+    cjk_reading_speed: 500,
+    media_playback_rate: 1.5,
+    external_font_hosts: "fonts.example.com",
+    block_filter_entry_rules: "block",
+    keep_filter_entry_rules: "keep",
+    stylesheet: "body{}",
+    custom_js: "void 0",
+    mark_read_on_view: true,
+    mark_read_on_media_player_completion: false,
+    always_open_external_links: true,
+    open_external_links_in_new_tab: false,
+    keyboard_shortcuts: true,
+    show_reading_time: true,
+    entry_swipe: false,
+  });
+
+  for (const args of [
+    ["users", "update", "1", "--json", "--theme", "bogus"],
+    ["users", "update", "1", "--json", "--entries-per-page", "0"],
+    ["users", "update", "1", "--json", "--media-playback-rate", "5"],
+  ]) {
+    const bad = await runCli(args, env);
+    assert.equal(bad.code, 2, `expected usage error for ${args.join(" ")}`);
+  }
+  assert.equal(mock.to("/v1/users/1").length, 1);
+});
+
+test("users create accepts external identity fields", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    res.writeHead(201, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: 5, username: "bob" }));
+  });
+  const run = await runCli(
+    [
+      "users", "create", "bob", "pw-123", "--json",
+      "--admin", "--google-id", "g-1", "--openid-connect-id", "o-1",
+    ],
+    env,
+  );
+  assert.equal(run.code, 0);
+  assert.deepEqual(json(mock.to("/v1/users")[0]), {
+    username: "bob",
+    password: "pw-123",
+    is_admin: true,
+    google_id: "g-1",
+    openid_connect_id: "o-1",
+  });
+});
+
+test("discover forwards documented fetch options", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("[]");
+  });
+  const run = await runCli(
+    [
+      "discover", "http://site.example", "--json",
+      "--user-agent", "UA", "--cookie", "C=1", "--username", "u", "--password", "p",
+      "--proxy-url", "http://proxy:8", "--no-fetch-via-proxy",
+      "--allow-self-signed-certificates", "--disable-http2",
+    ],
+    env,
+  );
+  assert.equal(run.code, 0);
+  assert.deepEqual(json(mock.to("/v1/discover")[0]), {
+    url: "http://site.example",
+    user_agent: "UA",
+    cookie: "C=1",
+    username: "u",
+    password: "p",
+    proxy_url: "http://proxy:8",
+    fetch_via_proxy: false,
+    allow_self_signed_certificates: true,
+    disable_http2: true,
+  });
+});
+
+test("api-keys create requires a non-empty description", async t => {
+  const { env, mock } = await setup(t);
+  const missing = await runCli(["api-keys", "create", "--json"], env);
+  expectJsonError(missing, 2, "--description");
+  const empty = await runCli(["api-keys", "create", "--description", "   ", "--json"], env);
+  expectJsonError(empty, 2, "must not be empty");
+  assert.equal(mock.requests.length, 0);
+});
+
+test("enclosures get and update validate media_progression", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.method === "PUT") {
+      res.writeHead(204);
+      res.end();
+    } else {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: 7, media_progression: 5 }));
+    }
+  });
+
+  const get = await runCli(["enclosures", "get", "7", "--json"], env);
+  assert.equal(get.code, 0);
+  assert.deepEqual(jsonOut(get), { id: 7, media_progression: 5 });
+
+  const update = await runCli(
+    ["enclosures", "update", "7", "--media-progression", "0", "--json"],
+    env,
+  );
+  assert.equal(update.code, 0);
+  assert.equal(mock.to("/v1/enclosures/7")[1].method, "PUT");
+  assert.deepEqual(json(mock.to("/v1/enclosures/7")[1]), { media_progression: 0 });
+
+  const negative = await runCli(
+    ["enclosures", "update", "7", "--media-progression", "-1", "--json"],
+    env,
+  );
+  expectJsonError(negative, 2, ">= 0");
+  assert.equal(mock.to("/v1/enclosures/7").length, 2);
+});
+
+// ---------------------------------------------------------------- file/stdin input
+
+const ENTRY_HTML = '<p>Line 1\n"quoted" & <b>bold</b>\n</p>\n';
+
+test("entries update and feeds import-entry read exact content from files and stdin", async t => {
+  const { env, mock, dirs } = await setup(t, (req, res) => {
+    if (req.path === "/v1/entries/5") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: 5, content: "<p>saved</p>" }));
+    } else if (req.path === "/v1/feeds/1/entries/import") {
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: 9 }));
+    }
+  });
+  const file = path.join(dirs.root, "entry.html");
+  await writeFile(file, ENTRY_HTML, "utf8");
+  const emptyFile = path.join(dirs.root, "empty.html");
+  await writeFile(emptyFile, "", "utf8");
+
+  const fromFile = await runCli(["entries", "update", "5", "--content-file", file, "--json"], env);
+  assert.equal(fromFile.code, 0);
+  assert.deepEqual(json(mock.to("/v1/entries/5")[0]), { content: ENTRY_HTML });
+
+  const fromStdin = await runCli(
+    ["entries", "update", "5", "--content-file", "-", "--json"],
+    env,
+    { input: "<p>from stdin</p>" },
+  );
+  assert.equal(fromStdin.code, 0);
+  assert.deepEqual(json(mock.to("/v1/entries/5")[1]), { content: "<p>from stdin</p>" });
+
+  const conflict = await runCli(
+    ["entries", "update", "5", "--content", "x", "--content-file", file, "--json"],
+    env,
+  );
+  expectJsonError(conflict, 2, "not both");
+  const empty = await runCli(["entries", "update", "5", "--content-file", emptyFile, "--json"], env);
+  expectJsonError(empty, 2, "cannot be empty");
+  const missing = await runCli(
+    ["entries", "update", "5", "--content-file", path.join(dirs.root, "missing.html"), "--json"],
+    env,
+  );
+  expectJsonError(missing, 2, "Cannot read entry content");
+  assert.equal(mock.to("/v1/entries/5").length, 2);
+
+  const imported = await runCli(
+    ["feeds", "import-entry", "1", "http://example.com/a", "--content-file", file, "--json"],
+    env,
+  );
+  assert.equal(imported.code, 0);
+  assert.deepEqual(jsonOut(imported), { id: 9 });
+  assert.deepEqual(json(mock.to("/v1/feeds/1/entries/import")[0]), {
+    url: "http://example.com/a",
+    content: ENTRY_HTML,
+  });
+
+  const importConflict = await runCli(
+    [
+      "feeds", "import-entry", "1", "http://example.com/b",
+      "--content", "x", "--content-file", file, "--json",
+    ],
+    env,
+  );
+  expectJsonError(importConflict, 2, "not both");
+  assert.equal(mock.to("/v1/feeds/1/entries/import").length, 1);
+});
+
+test("password and cookie files strip one trailing newline and reject conflicting inputs", async t => {
+  const { env, mock, dirs } = await setup(t, (req, res) => {
+    res.writeHead(req.method === "POST" ? 201 : 200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const passwordFile = path.join(dirs.root, "password.txt");
+  const cookieFile = path.join(dirs.root, "cookie.txt");
+  await writeFile(passwordFile, "super-secret-pw\n", "utf8");
+  await writeFile(cookieFile, "session=abc\r\n", "utf8");
+
+  const created = await runCli(
+    ["users", "create", "alice", "--password-file", passwordFile, "--json"],
+    env,
+  );
+  assert.equal(created.code, 0);
+  assert.deepEqual(json(mock.to("/v1/users")[0]), {
+    username: "alice",
+    password: "super-secret-pw",
+    is_admin: false,
+  });
+
+  const createConflict = await runCli(
+    ["users", "create", "bob", "inline-pw", "--password-file", passwordFile, "--json"],
+    env,
+  );
+  expectJsonError(createConflict, 2, "not both");
+
+  const createdStdin = await runCli(
+    ["users", "create", "carol", "--password-file", "-", "--json"],
+    env,
+    { input: "stdin-pw\n" },
+  );
+  assert.equal(createdStdin.code, 0);
+  assert.deepEqual(json(mock.to("/v1/users")[1]), {
+    username: "carol",
+    password: "stdin-pw",
+    is_admin: false,
+  });
+
+  const updated = await runCli(
+    ["users", "update", "1", "--password-file", passwordFile, "--json"],
+    env,
+  );
+  assert.equal(updated.code, 0);
+  assert.deepEqual(json(mock.to("/v1/users/1")[0]), { password: "super-secret-pw" });
+  const updateConflict = await runCli(
+    ["users", "update", "1", "--password", "x", "--password-file", passwordFile, "--json"],
+    env,
+  );
+  expectJsonError(updateConflict, 2, "not both");
+
+  const added = await runCli(
+    [
+      "feeds", "add", "http://example.com/f.xml",
+      "--cookie-file", cookieFile, "--password-file", passwordFile, "--json",
+    ],
+    env,
+  );
+  assert.equal(added.code, 0);
+  assert.deepEqual(json(mock.to("/v1/feeds")[0]), {
+    feed_url: "http://example.com/f.xml",
+    cookie: "session=abc",
+    password: "super-secret-pw",
+  });
+  const addConflict = await runCli(
+    ["feeds", "add", "http://example.com/f.xml", "--cookie", "manual", "--cookie-file", cookieFile, "--json"],
+    env,
+  );
+  expectJsonError(addConflict, 2, "not both");
+
+  const feedUpdated = await runCli(
+    ["feeds", "update", "1", "--cookie-file", "-", "--password-file", passwordFile, "--json"],
+    env,
+    { input: "new=1\n" },
+  );
+  assert.equal(feedUpdated.code, 0);
+  assert.deepEqual(json(mock.to("/v1/feeds/1")[0]), {
+    password: "super-secret-pw",
+    cookie: "new=1",
+  });
+
+  const discovered = await runCli(
+    [
+      "discover", "http://site.example",
+      "--cookie-file", cookieFile, "--password-file", passwordFile, "--json",
+    ],
+    env,
+  );
+  assert.equal(discovered.code, 0);
+  assert.deepEqual(json(mock.to("/v1/discover")[0]), {
+    url: "http://site.example",
+    cookie: "session=abc",
+    password: "super-secret-pw",
+  });
+  const discoverConflict = await runCli(
+    ["discover", "http://site.example", "--password", "x", "--password-file", passwordFile, "--json"],
+    env,
+  );
+  expectJsonError(discoverConflict, 2, "not both");
+
+  const twoStdin = await runCli(
+    ["feeds", "add", "http://example.com/f.xml", "--cookie-file", "-", "--password-file", "-", "--json"],
+    env,
+    { input: "x" },
+  );
+  expectJsonError(twoStdin, 2, "Only one option can read from stdin");
+  assert.equal(mock.to("/v1/users").length, 2);
+  assert.equal(mock.to("/v1/feeds").length, 1);
+});
+
+test("global --api-key-file works from file and stdin, rejects empty/conflict, and redacts secrets", async t => {
+  const { env, mock, dirs } = await setup(t, (req, res) => {
+    res.writeHead(req.path === "/v1/feeds" ? 400 : 200, { "content-type": "application/json" });
+    if (req.path === "/v1/feeds") {
+      res.end(JSON.stringify({
+        error_message: "bad password super-secret-pw cookie session=abc",
+      }));
+    } else {
+      res.end(JSON.stringify({ version: "2.3.6" }));
+    }
+  });
+  const noKeyEnv = { ...env, MINIFLUX_API_KEY: undefined };
+  const keyFile = path.join(dirs.root, "api-key.txt");
+  const passwordFile = path.join(dirs.root, "password.txt");
+  const cookieFile = path.join(dirs.root, "cookie.txt");
+  const emptyKeyFile = path.join(dirs.root, "empty-key.txt");
+  await writeFile(keyFile, "file-key-987\r\n", "utf8");
+  await writeFile(passwordFile, "super-secret-pw\n", "utf8");
+  await writeFile(cookieFile, "session=abc\n", "utf8");
+  await writeFile(emptyKeyFile, "\n", "utf8");
+
+  const fromFile = await runCli(["version", "--json", "--api-key-file", keyFile], noKeyEnv);
+  assert.equal(fromFile.code, 0);
+  assert.equal(mock.to("/v1/version")[0].headers["x-auth-token"], "file-key-987");
+
+  const fromStdin = await runCli(
+    ["version", "--json", "--api-key-file", "-"],
+    noKeyEnv,
+    { input: "stdin-key-555\n" },
+  );
+  assert.equal(fromStdin.code, 0);
+  assert.equal(mock.to("/v1/version")[1].headers["x-auth-token"], "stdin-key-555");
+
+  const conflict = await runCli(
+    ["version", "--json", "--api-key", "direct", "--api-key-file", keyFile],
+    noKeyEnv,
+  );
+  expectJsonError(conflict, 2, "not both");
+  const empty = await runCli(["version", "--json", "--api-key-file", emptyKeyFile], noKeyEnv);
+  expectJsonError(empty, 2, "API key file is empty");
+  const missing = await runCli(
+    ["version", "--json", "--api-key-file", path.join(dirs.root, "no-such-key.txt")],
+    noKeyEnv,
+  );
+  expectJsonError(missing, 2, "Cannot read API key");
+  assert.equal(mock.to("/v1/version").length, 2);
+
+  const redacted = await runCli(
+    [
+      "feeds", "add", "http://example.com/f.xml",
+      "--password-file", passwordFile, "--cookie-file", cookieFile, "--json",
+    ],
+    env,
+  );
+  assert.equal(redacted.code, 1);
+  const errorText = redacted.stdout;
+  assert.ok(errorText.includes("[REDACTED]"));
+  assert.ok(!errorText.includes("super-secret-pw"));
+  assert.ok(!errorText.includes("session=abc"));
+
+  const saveFile = path.join(dirs.root, "saved.json");
+  const saveRejected = await runCli(
+    ["config", "save", saveFile, "--url", "http://x", "--api-key-file", keyFile, "--json"],
+    noKeyEnv,
+  );
+  expectJsonError(saveRejected, 2, "MINIFLUX_API_KEY");
+  await assert.rejects(() => access(saveFile), Error);
+});
+
+test("import reads OPML from stdin and the same stdin cannot feed two inputs", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.path === "/v1/import") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "success" }));
+    }
+  });
+  const stdinOpml = `${OPML}\n`;
+  const imported = await runCli(["import", "-", "--json"], env, { input: stdinOpml });
+  assert.equal(imported.code, 0);
+  assert.deepEqual(jsonOut(imported), { status: "success" });
+  const req = mock.to("/v1/import")[0];
+  assert.equal(req.method, "POST");
+  assert.equal(req.body, stdinOpml);
+
+  const doubled = await runCli(
+    ["entries", "update", "5", "--content-file", "-", "--api-key-file", "-", "--json"],
+    env,
+    { input: "<p>x</p>" },
+  );
+  expectJsonError(doubled, 2, "Only one option can read from stdin");
+  assert.equal(mock.to("/v1/entries/5").length, 0);
+});
+
+// ---------------------------------------------------------------- priority features
+
+test("entries output modes: raw, no-markdown, full-feed, fields, compact and ndjson", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+      if (req.path === "/v1/entries") {
+        res.end(entriesResponse());
+      } else if (req.path === "/v1/entries/1") {
+        const parsed: unknown = JSON.parse(entriesResponse());
+        if (
+          parsed !== null &&
+          typeof parsed === "object" &&
+          "entries" in parsed &&
+          Array.isArray(parsed.entries)
+        ) {
+          res.end(JSON.stringify(parsed.entries[0]));
+        }
+      }
+  });
+
+  const raw = await runCli(["entries", "list", "--json", "--raw"], env);
+  assert.equal(raw.code, 0);
+  const rawEntry = (jsonOut(raw) as Record<string, unknown>[])[0] as Record<string, unknown>;
+  assert.equal(rawEntry.content, "<h1>Hello</h1><p>World</p>");
+  assert.equal(rawEntry.original_content, "<b>orig body</b>");
+  const rawFeed = rawEntry.feed as Record<string, unknown>;
+  assert.equal(rawFeed.site_url, "http://s");
+  assert.equal(rawFeed.token, "[REDACTED]");
+
+  const htmlOnly = await runCli(
+    ["entries", "list", "--json", "--no-markdown", "--full-feed"],
+    env,
+  );
+  assert.equal(htmlOnly.code, 0);
+  const htmlEntry = (jsonOut(htmlOnly) as Record<string, unknown>[])[0] as Record<string, unknown>;
+  assert.equal(htmlEntry.content, "<h1>Hello</h1><p>World</p>");
+  assert.equal((htmlEntry.feed as Record<string, unknown>).site_url, "http://s");
+
+  const fields = await runCli(
+    ["entries", "list", "--json", "--raw", "--fields", "id,title,content"],
+    env,
+  );
+  assert.equal(fields.code, 0);
+  const fieldEntry = (jsonOut(fields) as Record<string, unknown>[])[0] as Record<string, unknown>;
+  assert.deepEqual(Object.keys(fieldEntry).sort(), ["content", "id", "title"]);
+  assert.equal(fieldEntry.content, "<h1>Hello</h1><p>World</p>");
+
+  const get = await runCli(
+    ["entries", "get", "1", "--json", "--raw", "--fields", "id,content"],
+    env,
+  );
+  assert.equal(get.code, 0);
+  assert.deepEqual(jsonOut(get), { id: 1, content: "<h1>Hello</h1><p>World</p>" });
+
+  const beforeInvalid = mock.to("/v1/entries").length;
+  const invalid = await runCli(["entries", "list", "--json", "--fields", "id,nope"], env);
+  expectJsonError(invalid, 2, "Unknown entry field");
+  const conflict = await runCli(
+    ["entries", "list", "--json", "--metadata-only", "--fields", "id"],
+    env,
+  );
+  expectJsonError(conflict, 2, "not both");
+  assert.equal(mock.to("/v1/entries").length, beforeInvalid);
+
+  const compact = await runCli(["entries", "list", "--compact"], env);
+  assert.equal(compact.code, 0);
+  assert.equal(compact.stdout.trimEnd().split("\n").length, 1);
+  assert.equal((JSON.parse(compact.stdout) as unknown[]).length, 2);
+
+  const ndjson = await runCli(["entries", "list", "--ndjson"], env);
+  assert.equal(ndjson.code, 0);
+  const lines = ndjson.stdout.trimEnd().split("\n");
+  assert.equal(lines.length, 2);
+  assert.equal((JSON.parse(lines[0] as string) as Record<string, unknown>).content, "# Hello\n\nWorld");
+});
+
+test("entries list --all pages through results up to --max-items", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.path === "/v1/entries") {
+      const offset = Number(req.query.get("offset") ?? "0");
+      const limit = Number(req.query.get("limit") ?? "0");
+      const all = [1, 2, 3, 4, 5].map((id) => ({ id, title: `E${id}` }));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ total: all.length, entries: all.slice(offset, offset + limit) }));
+    }
+  });
+
+  const run = await runCli(
+    [
+      "entries", "list", "--json", "--all",
+      "--limit", "2", "--max-items", "3", "--with-total", "--fields", "id",
+    ],
+    env,
+  );
+  assert.equal(run.code, 0);
+  assert.deepEqual(jsonOut(run), {
+    total: 5,
+    limit: 2,
+    offset: 0,
+    entries: [{ id: 1 }, { id: 2 }, { id: 3 }],
+  });
+  const reqs = mock.to("/v1/entries");
+  assert.deepEqual(reqs.map((r) => r.query.get("offset")), ["0", "2"]);
+  assert.deepEqual(reqs.map((r) => r.query.get("limit")), ["2", "1"]);
+
+  const invalid = await runCli(["entries", "list", "--json", "--max-items", "3"], env);
+  expectJsonError(invalid, 2, "--all");
+  assert.equal(mock.to("/v1/entries").length, 2);
+});
+
+test("entries ids defaults to an ID array and supports --with-total", async t => {
+  const { env } = await setup(t, (req, res) => {
+    if (req.path === "/v1/entries/ids") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ total: 7, entry_ids: [1, 2] }));
+    }
+  });
+  const plain = await runCli(["entries", "ids", "--json"], env);
+  assert.equal(plain.code, 0);
+  assert.deepEqual(jsonOut(plain), [1, 2]);
+  const withTotal = await runCli(["entries", "ids", "--json", "--with-total"], env);
+  assert.equal(withTotal.code, 0);
+  assert.deepEqual(jsonOut(withTotal), { total: 7, entry_ids: [1, 2] });
+});
+
+test("HTTP Basic auth is used only when no API key is configured", async t => {
+  const { env, mock, dirs } = await setup(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("[]");
+  });
+  const noKeyEnv = { ...env, MINIFLUX_API_KEY: undefined };
+  const basic = (value: string): string => `Basic ${Buffer.from(value).toString("base64")}`;
+
+  const inline = await runCli(
+    ["feeds", "list", "--json", "--basic-username", "alice", "--basic-password", "s3cret"],
+    noKeyEnv,
+  );
+  assert.equal(inline.code, 0);
+  let req = mock.to("/v1/feeds")[0];
+  assert.equal(req.headers.authorization, basic("alice:s3cret"));
+  assert.equal(req.headers["x-auth-token"], undefined);
+
+  const pwFile = path.join(dirs.root, "basic-pw.txt");
+  await writeFile(pwFile, "file-pw\n", "utf8");
+  const fromFile = await runCli(
+    ["feeds", "list", "--json", "--basic-username", "alice", "--basic-password-file", pwFile],
+    noKeyEnv,
+  );
+  assert.equal(fromFile.code, 0);
+  req = mock.to("/v1/feeds")[1];
+  assert.equal(req.headers.authorization, basic("alice:file-pw"));
+
+  const fromEnv = await runCli(
+    ["feeds", "list", "--json"],
+    { ...noKeyEnv, MINIFLUX_USERNAME: "envuser", MINIFLUX_PASSWORD: "envpass" },
+  );
+  assert.equal(fromEnv.code, 0);
+  req = mock.to("/v1/feeds")[2];
+  assert.equal(req.headers.authorization, basic("envuser:envpass"));
+
+  const conflict = await runCli(
+    [
+      "feeds", "list", "--json",
+      "--basic-username", "alice", "--basic-password", "x", "--basic-password-file", pwFile,
+    ],
+    noKeyEnv,
+  );
+  expectJsonError(conflict, 2, "not both");
+  const missing = await runCli(
+    ["feeds", "list", "--json", "--basic-username", "alice"],
+    noKeyEnv,
+  );
+  expectJsonError(missing, 2, "requires both");
+  assert.equal(mock.to("/v1/feeds").length, 3);
+
+  const keyWins = await runCli(
+    ["feeds", "list", "--json", "--basic-username", "alice", "--basic-password", "x"],
+    env,
+  );
+  assert.equal(keyWins.code, 0);
+  req = mock.to("/v1/feeds")[3];
+  assert.equal(req.headers["x-auth-token"], API_KEY);
+  assert.equal(req.headers.authorization, undefined);
+});
+
+test("global --timeout and --retry apply to GET requests only", async t => {
+  const { env, mock } = await setup(t, (req, res, index) => {
+    if (req.path === "/v1/version") {
+      if (index === 0) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error_message: "temporary" }));
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ version: "2.3.6" }));
+      }
+    } else if (req.path === "/v1/feeds") {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error_message: "down" }));
+    }
+  });
+
+  const badTimeout = await runCli(["version", "--json", "--timeout", "0"], env);
+  expectJsonError(badTimeout, 2, ">= 1");
+  const badRetry = await runCli(["version", "--json", "--retry", "11"], env);
+  expectJsonError(badRetry, 2, "<= 10");
+  assert.equal(mock.requests.length, 0);
+
+  const retried = await runCli(["version", "--json", "--retry", "1"], env);
+  assert.equal(retried.code, 0);
+  assert.deepEqual(jsonOut(retried), { version: "2.3.6" });
+  assert.equal(mock.to("/v1/version").length, 2);
+
+  const post = await runCli(
+    ["feeds", "add", "http://example.com/f.xml", "--json", "--retry", "2"],
+    env,
+  );
+  assert.equal(post.code, 1);
+  assert.equal(mock.to("/v1/feeds").length, 1, "POST must not be retried");
+});
+
+test("global --timeout aborts slow API requests", async t => {
+  const { env } = await setup(t, (_req, res) => {
+    // Integration test against the real request timeout: deterministic fake timers cannot cross the CLI process boundary.
+    const timer = setTimeout(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ version: "slow" }));
+      }
+    }, 1200);
+    res.on("close", () => clearTimeout(timer));
+    return false;
+  });
+  const run = await runCli(["version", "--json", "--timeout", "1"], env);
+  assert.equal(run.code, 1);
+  const parsed = jsonOut(run) as Record<string, unknown>;
+  assert.ok(String(parsed.error_message).includes("timed out after 1 seconds"));
+});
+
+test("api-keys create --token-file writes a private token file without printing it", async t => {
+  const { env, mock, dirs } = await setup(t, (req, res) => {
+    if (req.path === "/v1/api-keys" && req.method === "POST") {
+      const description = (req.json as Record<string, unknown>).description;
+      const status = description === "fail" ? 500 : 201;
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: 9,
+        description,
+        token: status === 201 ? "tok-secret-value-123" : undefined,
+        error_message: status === 500 ? "boom" : undefined,
+      }));
+    }
+  });
+  const file = path.join(dirs.root, "created-key.txt");
+  const run = await runCli(
+    ["api-keys", "create", "--description", "file key", "--token-file", file, "--json"],
+    env,
+  );
+  assert.equal(run.code, 0);
+  const parsed = jsonOut(run) as Record<string, unknown>;
+  assert.equal(parsed.id, 9);
+  assert.equal(parsed.token, "[REDACTED]");
+  assert.equal(parsed.token_file, file);
+  assert.ok(!run.stdout.includes("tok-secret-value-123"));
+  assert.equal(await readFile(file, "utf8"), "tok-secret-value-123\n");
+  if (process.platform !== "win32") {
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+  }
+
+  const again = await runCli(
+    ["api-keys", "create", "--description", "file key", "--token-file", file, "--json"],
+    env,
+  );
+  expectJsonError(again, 2, "already exists");
+  assert.equal(mock.to("/v1/api-keys").length, 1);
+  assert.equal(await readFile(file, "utf8"), "tok-secret-value-123\n");
+
+  const failFile = path.join(dirs.root, "failed-key.txt");
+  const failed = await runCli(
+    ["api-keys", "create", "--description", "fail", "--token-file", failFile, "--json"],
+    env,
+  );
+  assert.equal(failed.code, 1);
+  await assert.rejects(() => access(failFile), Error);
+  assert.equal(mock.to("/v1/api-keys").length, 2);
 });
