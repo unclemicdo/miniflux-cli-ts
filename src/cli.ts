@@ -86,6 +86,7 @@ const ENTRY_OUTPUT_FIELDS: Record<string, true> = {
   enclosures: true,
   feed: true,
   tags: true,
+  language: true,
   original_content: true,
   external_id: true,
 };
@@ -720,7 +721,7 @@ export async function runCli(argv: string[]): Promise<number> {
     return cachedBasicAuth;
   }
 
-  async function getClient(): Promise<MinifluxClient> {
+  async function getClient(authenticate = true): Promise<MinifluxClient> {
     if (!cachedClient) {
       const config = await getConfig();
       const opts = program.opts() as RootOpts;
@@ -730,7 +731,7 @@ export async function runCli(argv: string[]): Promise<number> {
       };
       if (opts.timeout !== undefined) clientConfig.timeoutMs = opts.timeout * 1000;
       if (opts.retry !== undefined) clientConfig.retries = opts.retry;
-      if (!config.apiKey) {
+      if (authenticate && !config.apiKey) {
         const basic = await getBasicAuth();
         if (basic) {
           clientConfig.username = basic.username;
@@ -810,7 +811,7 @@ export async function runCli(argv: string[]): Promise<number> {
     .command("health")
     .description("Check Miniflux server health.")
     .action(async () => {
-      const client = await getClient();
+      const client = await getClient(false);
       const ok = await client.healthcheck();
       if (ok) {
         emit({ status: "healthy", url: client.config.url }, { json: jsonOut(), message: "✓ Miniflux is healthy" });
@@ -1069,7 +1070,7 @@ export async function runCli(argv: string[]): Promise<number> {
           direction: opts.direction ?? "desc",
         });
         validateEntryFilterBounds(filters);
-        const json = jsonOut();
+        const json = jsonOut() || opts.fields !== undefined;
         const client = await getClient();
         let rawEntries: Record<string, unknown>[] = [];
         let total = 0;
@@ -1790,14 +1791,19 @@ export async function runCli(argv: string[]): Promise<number> {
     .command("list")
     .description("List all API keys.")
     .action(async () => {
+      const json = jsonOut();
       const client = await getClient();
       const list = asArray(await client.getApiKeys());
+      if (json) {
+        emit(list, { json });
+        return;
+      }
       const rows = list.map((k) => [
         k.id ?? "",
         trunc(k.description, 40) || "(none)",
         k.created_at ? trunc(k.created_at, 10) : "",
       ]);
-      emitTable(["ID", "Description", "Created"], rows, `API Keys (${list.length})`, { json: jsonOut() });
+      emitTable(["ID", "Description", "Created"], rows, `API Keys (${list.length})`, { json });
     });
 
   apiKeys

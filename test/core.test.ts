@@ -51,6 +51,9 @@ test("redactSecrets replaces secret keys recursively, case-insensitively", () =>
     token: "t1",
     COOKIE: "c1",
     apprise_service_urls: "u1",
+    webhook_url: "w1",
+    gotify_token: "g1",
+    token_file: "/tmp/token",
     keep: "kept",
     nested: { TOKEN: "t2", ok: 1 },
     list: [{ password: "p2" }, "plain", 42, null],
@@ -61,6 +64,9 @@ test("redactSecrets replaces secret keys recursively, case-insensitively", () =>
   assert.equal(output.token, REDACTED);
   assert.equal(output.COOKIE, REDACTED);
   assert.equal(output.apprise_service_urls, REDACTED);
+  assert.equal(output.webhook_url, REDACTED);
+  assert.equal(output.gotify_token, REDACTED);
+  assert.equal(output.token_file, "/tmp/token");
   assert.equal(output.keep, "kept");
   assert.equal((output.nested as Record<string, unknown>).TOKEN, REDACTED);
   assert.equal((output.nested as Record<string, unknown>).ok, 1);
@@ -536,7 +542,7 @@ test("query params: arrays repeated, booleans lowercase, numbers string, null/un
   assert.equal(req.query.has("undef"), false);
 });
 
-test("getEntries: plain, feed and category paths with feed_id popped and category_id kept", async t => {
+test("getEntries sends all filters to the unified /v1/entries endpoint", async t => {
   const mock = await makeMock(t);
   const client = makeClient(mock);
 
@@ -546,20 +552,12 @@ test("getEntries: plain, feed and category paths with feed_id popped and categor
   assert.equal(req.query.get("limit"), "5");
 
   await client.getEntries({ feed_id: 7, category_id: 3, limit: 5 } as never);
-  req = mock.to("/v1/feeds/7/entries")[0];
+  req = mock.to("/v1/entries")[1];
+  assert.equal(req.query.get("feed_id"), "7");
   assert.equal(req.query.get("category_id"), "3");
   assert.equal(req.query.get("limit"), "5");
-  assert.equal(req.query.has("feed_id"), false);
-
-  await client.getEntries({ category_id: 3 } as never);
-  req = mock.to("/v1/categories/3/entries")[0];
-  assert.equal(req.query.has("category_id"), false);
-
-  // Falsy ids are popped and fall through to the plain path (legacy behavior).
-  await client.getEntries({ feed_id: 0, category_id: 0 } as never);
-  req = mock.to("/v1/entries")[1];
-  assert.equal(req.query.has("feed_id"), false);
-  assert.equal(req.query.has("category_id"), false);
+  assert.equal(mock.to("/v1/feeds/7/entries").length, 0);
+  assert.equal(mock.to("/v1/categories/3/entries").length, 0);
 });
 
 test("getEntryIds serializes starred explicitly, false included", async t => {

@@ -137,6 +137,12 @@ test("health: healthy reports exit 0 in both modes", async t => {
   const asJson = await runCli(["--json", "health"], env);
   const parsed = jsonOut(asJson) as Record<string, unknown>;
   assert.equal(parsed.status, "healthy");
+
+  const noAuthNeeded = await runCli(
+    ["health", "--json"],
+    { ...env, MINIFLUX_API_KEY: undefined, MINIFLUX_PASSWORD: "orphaned-password" },
+  );
+  assert.equal(noAuthNeeded.code, 0);
 });
 
 test("health: unhealthy exits 1 without an extra error line", async t => {
@@ -174,6 +180,8 @@ test("feeds list --json emits raw untruncated fields and redacts secrets", async
             checked_at: "2026-01-02T03:04:05.000Z",
             parsing_error_count: 0,
             token: "tok-secret-value",
+            gotify_token: "gotify-secret-value",
+            webhook_url: "https://hooks.example/secret-value",
           },
         ]),
       );
@@ -185,7 +193,11 @@ test("feeds list --json emits raw untruncated fields and redacts secrets", async
   assert.equal(feeds.length, 1);
   assert.equal(feeds[0].title, "T".repeat(200));
   assert.equal(feeds[0].token, "[REDACTED]");
+  assert.equal(feeds[0].gotify_token, "[REDACTED]");
+  assert.equal(feeds[0].webhook_url, "[REDACTED]");
   assert.ok(!run.stdout.includes("tok-secret-value"));
+  assert.ok(!run.stdout.includes("gotify-secret-value"));
+  assert.ok(!run.stdout.includes("hooks.example/secret-value"));
 });
 
 test("feeds get hides nested secrets even in non-JSON mode", async t => {
@@ -234,6 +246,7 @@ function entriesResponse(): string {
   const entry = {
     id: 1,
     feed_id: 1,
+    language: "en",
     title: "Entry One",
     url: "http://e/1",
     author: "auth",
@@ -327,7 +340,7 @@ test("entries list --metadata-only restricts fields and slims/nulls feed", async
 
 test("entries list forwards filters to the server", async t => {
   const { env, mock } = await setup(t, (req, res) => {
-    if (req.path === "/v1/feeds/3/entries") {
+    if (req.path === "/v1/entries") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ total: 0, entries: [] }));
     }
@@ -353,8 +366,9 @@ test("entries list forwards filters to the server", async t => {
     env,
   );
   assert.equal(run.code, 0);
-  const req = mock.to("/v1/feeds/3/entries")[0];
+  const req = mock.to("/v1/entries")[0];
   assert.deepEqual(req.query.getAll("status"), ["read", "unread"]);
+  assert.equal(req.query.get("feed_id"), "3");
   assert.equal(req.query.get("category_id"), "2");
   assert.equal(req.query.get("starred"), "true");
   assert.equal(req.query.get("search"), "query");
@@ -366,7 +380,7 @@ test("entries list forwards filters to the server", async t => {
   assert.equal(req.query.get("before_entry_id"), "9");
   assert.equal(req.query.get("order"), "id");
   assert.equal(req.query.get("direction"), "asc");
-  assert.equal(req.query.has("feed_id"), false);
+  assert.equal(mock.to("/v1/feeds/3/entries").length, 0);
 });
 
 test("entries list validates ranges and bound order before any request", async t => {
@@ -1009,7 +1023,7 @@ test("counters, integrations, icons, version and me", async t => {
   assert.deepEqual(jsonOut(me), { id: 1, username: "admin" });
 });
 
-test("api-keys create redacts the token; list uses header-keyed rows; delete hits endpoint", async t => {
+test("api-keys create redacts the token; list returns raw objects; delete hits endpoint", async t => {
   const { env, mock } = await setup(t, (req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     if (req.path === "/v1/api-keys" && req.method === "GET") {
@@ -1035,8 +1049,8 @@ test("api-keys create redacts the token; list uses header-keyed rows; delete hit
 
   const list = await runCli(["api-keys", "list", "--json"], env);
   assert.deepEqual(jsonOut(list), [
-    { ID: 1, Description: "(none)", Created: "2026-01-02" },
-    { ID: 2, Description: "d".repeat(40), Created: "2025-12-31" },
+    { id: 1, description: "", created_at: "2026-01-02T03:04:05Z" },
+    { id: 2, description: "d".repeat(45), created_at: "2025-12-31T10:00:00Z" },
   ]);
 
   const deleted = await runCli(["api-keys", "delete", "3"], env);
@@ -1856,6 +1870,23 @@ test("entries output modes: raw, no-markdown, full-feed, fields, compact and ndj
   const fieldEntry = (jsonOut(fields) as Record<string, unknown>[])[0] as Record<string, unknown>;
   assert.deepEqual(Object.keys(fieldEntry).sort(), ["content", "id", "title"]);
   assert.equal(fieldEntry.content, "<h1>Hello</h1><p>World</p>");
+
+  const language = await runCli(
+    ["entries", "list", "--json", "--fields", "id,language"],
+    env,
+  );
+  assert.equal(language.code, 0);
+  assert.deepEqual(jsonOut(language), [{ id: 1, language: "en" }, { id: 2 }]);
+
+  const fieldsImplyJson = await runCli(
+    ["entries", "list", "--fields", "id,title"],
+    env,
+  );
+  assert.equal(fieldsImplyJson.code, 0);
+  assert.deepEqual(jsonOut(fieldsImplyJson), [
+    { id: 1, title: "Entry One" },
+    { id: 2, title: "Entry Two" },
+  ]);
 
   const get = await runCli(
     ["entries", "get", "1", "--json", "--raw", "--fields", "id,content"],

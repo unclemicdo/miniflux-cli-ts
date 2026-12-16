@@ -95,7 +95,7 @@ export class MinifluxClient {
       this.headers["Authorization"] =
         `Basic ${Buffer.from(`${config.username}:${config.password}`).toString("base64")}`;
     }
-    this.baseUrl = config.url;
+    this.baseUrl = config.url.replace(/\/+$/, "");
     this.fetchImpl = opts?.fetch ?? ((input, init) => fetch(input, init));
     this.redactValues = [config.apiKey, config.password].filter(
       (value): value is string => Boolean(value),
@@ -368,36 +368,10 @@ export class MinifluxClient {
   getEntries(
     filters: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    const params: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(filters)) {
-      if (value === null || value === undefined) continue;
-      params[key] = value;
-    }
-
-    const feedId = params["feed_id"];
-    delete params["feed_id"];
-    if (feedId) {
-      return this.request({
-        method: "GET",
-        endpoint: `/v1/feeds/${feedId}/entries`,
-        params,
-      }) as Promise<Record<string, unknown>>;
-    }
-
-    const categoryId = params["category_id"];
-    delete params["category_id"];
-    if (categoryId) {
-      return this.request({
-        method: "GET",
-        endpoint: `/v1/categories/${categoryId}/entries`,
-        params,
-      }) as Promise<Record<string, unknown>>;
-    }
-
     return this.request({
       method: "GET",
       endpoint: "/v1/entries",
-      params,
+      params: filters,
     }) as Promise<Record<string, unknown>>;
   }
 
