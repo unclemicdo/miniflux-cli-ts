@@ -3,12 +3,13 @@
  * Miniflux HTTP client. All client tests run against a local 127.0.0.1 mock.
  */
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 
 import { MinifluxClient } from "../src/client.js";
 import { MinifluxAPIError } from "../src/errors.js";
 import { htmlToMarkdown, optimizeEntry, slimFeed } from "../src/markdown.js";
-import { emit, emitTable } from "../src/output.js";
+import { emit, emitTable, setJsonOutputFormat } from "../src/output.js";
 import { REDACTED, redactSecrets, redactText } from "../src/redact.js";
 import { API_KEY, setResponder, startMockMiniflux, type MockMiniflux } from "./helpers.js";
 
@@ -50,6 +51,9 @@ test("redactSecrets replaces secret keys recursively, case-insensitively", () =>
     token: "t1",
     COOKIE: "c1",
     apprise_service_urls: "u1",
+    webhook_url: "w1",
+    gotify_token: "g1",
+    token_file: "/tmp/token",
     keep: "kept",
     nested: { TOKEN: "t2", ok: 1 },
     list: [{ password: "p2" }, "plain", 42, null],
@@ -60,6 +64,9 @@ test("redactSecrets replaces secret keys recursively, case-insensitively", () =>
   assert.equal(output.token, REDACTED);
   assert.equal(output.COOKIE, REDACTED);
   assert.equal(output.apprise_service_urls, REDACTED);
+  assert.equal(output.webhook_url, REDACTED);
+  assert.equal(output.gotify_token, REDACTED);
+  assert.equal(output.token_file, "/tmp/token");
   assert.equal(output.keep, "kept");
   assert.equal((output.nested as Record<string, unknown>).TOKEN, REDACTED);
   assert.equal((output.nested as Record<string, unknown>).ok, 1);
@@ -135,6 +142,22 @@ test("optimizeEntry leaves falsy content untouched and drops non-object feed", (
   assert.ok(!("feed" in out2));
 });
 
+test("optimizeEntry options preserve HTML and full feed when requested", () => {
+  const entry = {
+    content: "<h1>Body</h1>",
+    original_content: "<b>Orig</b>",
+    feed: { id: 5, title: "Feed", site_url: "http://s" },
+  };
+  const html = optimizeEntry(entry, { markdown: false });
+  assert.equal(html.content, "<h1>Body</h1>");
+  assert.equal(html.original_content, "<b>Orig</b>");
+  assert.deepEqual(html.feed, { id: 5, title: "Feed" });
+
+  const raw = optimizeEntry(entry, { markdown: false, fullFeed: true });
+  assert.equal(raw.content, "<h1>Body</h1>");
+  assert.deepEqual(raw.feed, { id: 5, title: "Feed", site_url: "http://s" });
+});
+
 // ---------------------------------------------------------------- output
 
 test("emit: JSON mode emits pretty JSON plus newline", async () => {
@@ -176,6 +199,23 @@ test("emit redacts secrets in both modes", async () => {
   const data = { token: "t", nested: { password: "p" } };
   assert.ok((await captureStdout(() => emit(data, { json: true }))).includes(REDACTED));
   assert.ok((await captureStdout(() => emit(data, {}))).includes(REDACTED));
+});
+
+test("setJsonOutputFormat toggles compact and NDJSON output", async () => {
+  try {
+    setJsonOutputFormat({ compact: true });
+    assert.equal(
+      await captureStdout(() => emit({ a: 1, b: [2] }, { json: true })),
+      '{"a":1,"b":[2]}\n',
+    );
+    setJsonOutputFormat({ ndjson: true });
+    assert.equal(
+      await captureStdout(() => emit([{ a: 1 }, { b: 2 }], { json: true })),
+      '{"a":1}\n{"b":2}\n',
+    );
+  } finally {
+    setJsonOutputFormat({ compact: false, ndjson: false });
+  }
 });
 
 test("emitTable: JSON mode maps rows onto headers as objects", async () => {
@@ -228,6 +268,104 @@ test("client sends X-Auth-Token and parses JSON responses", async t => {
   const req = mock.to("/v1/feeds")[0];
   assert.equal(req.method, "GET");
   assert.equal(req.headers["x-auth-token"], API_KEY);
+});
+
+test("client prefers API key over Basic auth and redacts basic password errors", async t => {
+  const mock = await makeMock(t, (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: 1 }));
+  });
+
+  const keyClient = new MinifluxClient({
+    url: mock.url,
+    apiKey: API_KEY,
+    username: "alice",
+    password: "basic-secret",
+  });
+  assert.deepEqual(await keyClient.me(), { id: 1 });
+  let req = mock.to("/v1/me")[0];
+  assert.equal(req.headers["x-auth-token"], API_KEY);
+  assert.equal(req.headers.authorization, undefined);
+
+  const basicClient = new MinifluxClient({
+    url: mock.url,
+    apiKey: "",
+    username: "alice",
+    password: "basic-secret",
+  });
+  assert.deepEqual(await basicClient.me(), { id: 1 });
+  req = mock.to("/v1/me")[1];
+  assert.equal(
+    req.headers.authorization,
+    `Basic ${Buffer.from("alice:basic-secret").toString("base64")}`,
+  );
+  assert.equal(req.headers["x-auth-token"], undefined);
+
+  const errorMock = await makeMock(t, (_request, res) => {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error_message: "bad password basic-secret" }));
+  });
+  const rejected = new MinifluxClient({
+    url: errorMock.url,
+    apiKey: "",
+    username: "alice",
+    password: "basic-secret",
+  });
+  await assert.rejects(
+    () => rejected.me(),
+    (e: unknown) => {
+      assert.ok(e instanceof MinifluxAPIError);
+      assert.ok(e.message.includes(REDACTED));
+      assert.ok(!e.message.includes("basic-secret"));
+      return true;
+    },
+  );
+});
+
+test("client retries transient GET failures but never retries mutations", async () => {
+  // Retry backoff uses real timers; a single 100ms backoff exercises the real retry path.
+  let getCalls = 0;
+  const getClient = new MinifluxClient(
+    { url: "http://example.invalid", apiKey: API_KEY, retries: 2 },
+    {
+      fetch: async () => {
+        getCalls += 1;
+        if (getCalls === 1) return new Response("temporary", { status: 503 });
+        return new Response(JSON.stringify({ version: "2.3.6" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    },
+  );
+  assert.deepEqual(await getClient.getVersion(), { version: "2.3.6" });
+  assert.equal(getCalls, 2);
+
+  let postCalls = 0;
+  const postClient = new MinifluxClient(
+    { url: "http://example.invalid", apiKey: API_KEY, retries: 2 },
+    {
+      fetch: async () => {
+        postCalls += 1;
+        return new Response(JSON.stringify({ error_message: "down" }), { status: 503 });
+      },
+    },
+  );
+  await assert.rejects(() => postClient.createFeed("http://example.com/f"), /HTTP 503/);
+  assert.equal(postCalls, 1);
+});
+
+test("client timeout is configurable", async () => {
+  const client = new MinifluxClient(
+    { url: "http://example.invalid", apiKey: API_KEY, timeoutMs: 20 },
+    {
+      fetch: async (_input, init) => {
+        await delay(1000, undefined, { signal: init?.signal ?? undefined });
+        return new Response("{}", { status: 200 });
+      },
+    },
+  );
+  await assert.rejects(() => client.getVersion(), /timed out after 0.02 seconds/);
 });
 
 test("client counters hits /v1/feeds/counters", async t => {
@@ -348,6 +486,41 @@ test("empty 200 body becomes {}; non-empty JSON is parsed", async t => {
   assert.deepEqual(await client.getFeed(2), { id: 2 });
 });
 
+test("non-JSON success responses fail with a redacted MinifluxAPIError", async t => {
+  const mock = await makeMock(t, (req, res) => {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(`<html>proxy error ${API_KEY}</html>`);
+  });
+  await assert.rejects(
+    () => makeClient(mock).getFeeds(),
+    (e: unknown) => {
+      assert.ok(e instanceof MinifluxAPIError);
+      assert.match(e.message, /invalid JSON \(HTTP 200\)/);
+      assert.ok(e.message.includes(REDACTED));
+      assert.ok(!e.message.includes(API_KEY));
+      return true;
+    },
+  );
+});
+
+test("client exposes share, unshare, feed entry import and scoped entry lookups", async t => {
+  const mock = await makeMock(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const client = makeClient(mock);
+  await client.shareEntry(5);
+  await client.unshareEntry(5);
+  await client.importFeedEntry(3, { url: "http://example.com/a", tags: ["x"] });
+  await client.getCategoryEntry(2, 5);
+  assert.equal(mock.to("/v1/entries/5/share")[0].method, "POST");
+  assert.equal(mock.to("/v1/entries/5/share")[1].method, "DELETE");
+  const imported = mock.to("/v1/feeds/3/entries/import")[0];
+  assert.equal(imported.method, "POST");
+  assert.deepEqual(imported.json, { url: "http://example.com/a", tags: ["x"] });
+  assert.equal(mock.to("/v1/categories/2/entries/5")[0].method, "GET");
+});
+
 test("query params: arrays repeated, booleans lowercase, numbers string, null/undefined/empty arrays dropped", async t => {
   const mock = await makeMock(t);
   await makeClient(mock).getEntries({
@@ -369,7 +542,7 @@ test("query params: arrays repeated, booleans lowercase, numbers string, null/un
   assert.equal(req.query.has("undef"), false);
 });
 
-test("getEntries: plain, feed and category paths with feed_id popped and category_id kept", async t => {
+test("getEntries sends all filters to the unified /v1/entries endpoint", async t => {
   const mock = await makeMock(t);
   const client = makeClient(mock);
 
@@ -379,20 +552,12 @@ test("getEntries: plain, feed and category paths with feed_id popped and categor
   assert.equal(req.query.get("limit"), "5");
 
   await client.getEntries({ feed_id: 7, category_id: 3, limit: 5 } as never);
-  req = mock.to("/v1/feeds/7/entries")[0];
+  req = mock.to("/v1/entries")[1];
+  assert.equal(req.query.get("feed_id"), "7");
   assert.equal(req.query.get("category_id"), "3");
   assert.equal(req.query.get("limit"), "5");
-  assert.equal(req.query.has("feed_id"), false);
-
-  await client.getEntries({ category_id: 3 } as never);
-  req = mock.to("/v1/categories/3/entries")[0];
-  assert.equal(req.query.has("category_id"), false);
-
-  // Falsy ids are popped and fall through to the plain path (legacy behavior).
-  await client.getEntries({ feed_id: 0, category_id: 0 } as never);
-  req = mock.to("/v1/entries")[1];
-  assert.equal(req.query.has("feed_id"), false);
-  assert.equal(req.query.has("category_id"), false);
+  assert.equal(mock.to("/v1/feeds/7/entries").length, 0);
+  assert.equal(mock.to("/v1/categories/3/entries").length, 0);
 });
 
 test("getEntryIds serializes starred explicitly, false included", async t => {

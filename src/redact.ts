@@ -2,13 +2,19 @@
 
 export const REDACTED = "[REDACTED]";
 
-const SECRET_KEYS = new Set([
-  "password",
-  "api_key",
-  "token",
-  "cookie",
-  "apprise_service_urls",
-]);
+const SECRET_KEYS: Record<string, true> = {
+  password: true,
+  api_key: true,
+  token: true,
+  cookie: true,
+  apprise_service_urls: true,
+  webhook_url: true,
+};
+
+function isSecretKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return SECRET_KEYS[lower] === true || lower.endsWith("_token");
+}
 
 /** Recursively redact secret-keyed values in dicts/arrays (case-insensitive). */
 export function redactSecrets(data: unknown): unknown {
@@ -19,9 +25,7 @@ export function redactSecrets(data: unknown): unknown {
     const source = data as Record<string, unknown>;
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(source)) {
-      result[key] = SECRET_KEYS.has(key.toLowerCase())
-        ? REDACTED
-        : redactSecrets(value);
+      result[key] = isSecretKey(key) ? REDACTED : redactSecrets(value);
     }
     return result;
   }

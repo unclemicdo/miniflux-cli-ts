@@ -3,8 +3,17 @@
 import { AbortError } from "./errors.js";
 import { redactSecrets } from "./redact.js";
 
-export function jsonText(data: unknown): string {
-  return JSON.stringify(data, null, 2);
+let outputFormat: { compact: boolean; ndjson: boolean } = {
+  compact: false,
+  ndjson: false,
+};
+
+export function setJsonOutputFormat(opts: { compact?: boolean; ndjson?: boolean }): void {
+  outputFormat = { compact: Boolean(opts.compact), ndjson: Boolean(opts.ndjson) };
+}
+
+export function jsonText(data: unknown, compact = false): string {
+  return JSON.stringify(data, null, compact ? undefined : 2);
 }
 
 interface EmitOptions {
@@ -27,7 +36,17 @@ function writePrompt(s: string): void {
 export function emit(data: unknown, opts: EmitOptions = {}): void {
   const redacted = redactSecrets(data);
   if (opts.json) {
-    writeLine(jsonText(redacted));
+    if (outputFormat.ndjson) {
+      if (Array.isArray(redacted)) {
+        for (const item of redacted) {
+          writeLine(JSON.stringify(item));
+        }
+      } else {
+        writeLine(JSON.stringify(redacted));
+      }
+      return;
+    }
+    writeLine(jsonText(redacted, outputFormat.compact));
     return;
   }
   if (typeof redacted === "string") {
