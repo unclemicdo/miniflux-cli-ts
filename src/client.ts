@@ -26,6 +26,22 @@ interface RequestOptions {
   rawBody?: string;
   contentType?: string;
   timeoutMs?: number;
+  retryable?: boolean;
+}
+
+function describeNetworkError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = (err as Error & { cause?: unknown }).cause;
+  if (!cause) return err.message;
+  if (cause instanceof AggregateError && cause.errors.length > 0) {
+    const first = cause.errors[0];
+    const detail = first instanceof Error ? first.message : String(first);
+    return detail ? `${err.message}: ${detail}` : err.message;
+  }
+  if (cause instanceof Error && cause.message) {
+    return `${err.message}: ${cause.message}`;
+  }
+  return err.message;
 }
 
 function paramToString(value: unknown): string {
@@ -128,8 +144,8 @@ export class MinifluxClient {
     }
 
     const timeoutMs = opts.timeoutMs ?? this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const maxAttempts =
-      opts.method === "GET" ? 1 + Math.max(0, this.config.retries ?? 0) : 1;
+    const isRetryable = opts.retryable ?? opts.method === "GET";
+    const maxAttempts = isRetryable ? 1 + Math.max(0, this.config.retries ?? 0) : 1;
 
     for (let attempt = 1; ; attempt++) {
       const canRetry = attempt < maxAttempts;
@@ -152,7 +168,7 @@ export class MinifluxClient {
             `Miniflux API request timed out after ${timeoutMs / 1000} seconds`,
           );
         }
-        throw e;
+        throw new Error(this.redact(describeNetworkError(e)));
       }
 
       const retryableStatus =
@@ -419,7 +435,7 @@ export class MinifluxClient {
     }) as Promise<Record<string, unknown>>;
   }
 
-  updateEntries(
+  async updateEntries(
     entryIds: number[],
     changes: string | { status?: string | null; starred?: boolean | null },
   ): Promise<Record<string, unknown>> {
@@ -455,6 +471,7 @@ export class MinifluxClient {
       method: "GET",
       endpoint: `/v1/entries/${id}/fetch-content`,
       params: { update_content: updateContent ? "true" : "false" },
+      retryable: !updateContent,
     }) as Promise<Record<string, unknown>>;
   }
 
@@ -547,11 +564,14 @@ export class MinifluxClient {
     >;
   }
 
-  getUser(idOrUsername: number | string): Promise<Record<string, unknown>> {
+  async getUser(idOrUsername: number | string): Promise<Record<string, unknown>> {
     const lookup = String(idOrUsername).replace(/^\/+|\/+$/g, "");
+    if (!lookup) {
+      throw new Error("User ID or username must not be empty");
+    }
     return this.request({
       method: "GET",
-      endpoint: `/v1/users/${lookup}`,
+      endpoint: `/v1/users/${encodeURIComponent(lookup)}`,
     }) as Promise<Record<string, unknown>>;
   }
 

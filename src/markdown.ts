@@ -2,8 +2,18 @@
 
 import { NodeHtmlMarkdown } from "node-html-markdown";
 
+let translator: NodeHtmlMarkdown | null = null;
+
+function getTranslator(): NodeHtmlMarkdown {
+  if (!translator) {
+    translator = new NodeHtmlMarkdown();
+  }
+  return translator;
+}
+
 export function htmlToMarkdown(html: string): string {
-  return NodeHtmlMarkdown.translate(html).trim();
+  if (!html) return "";
+  return getTranslator().translate(html).trim();
 }
 
 export function slimFeed(feed: Record<string, unknown>): {

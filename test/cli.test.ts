@@ -8,6 +8,7 @@ import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
 import path from "node:path";
 
+import { defaultConfigPath } from "../src/config.js";
 import {
   API_KEY,
   cliEnv,
@@ -584,7 +585,11 @@ test("config set is always rejected as standalone", async t => {
 
 test("env overrides file values; file legacy api_key readable when env key absent", async t => {
   const { env, mock, dirs } = await setup(t);
-  const file = path.join(dirs.xdg, "miniflux-cli", "config.json");
+  const file = defaultConfigPath(
+    process.platform,
+    { XDG_CONFIG_HOME: dirs.xdg, APPDATA: dirs.appdata },
+    dirs.home,
+  );
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(
     file,
@@ -2125,4 +2130,144 @@ test("api-keys create --token-file writes a private token file without printing 
   assert.equal(failed.code, 1);
   await assert.rejects(() => access(failFile), Error);
   assert.equal(mock.to("/v1/api-keys").length, 2);
+});
+
+test("bare subcommand groups print their own help and root help has one Commands section", async t => {
+  const { env } = await setup(t);
+  const rootHelp = await runCli(["--help"], env);
+  assert.equal(rootHelp.code, 0);
+  assert.equal(rootHelp.stdout.match(/^Commands:/gm)?.length, 1);
+
+  const feedsHelp = await runCli(["feeds"], env);
+  assert.equal(feedsHelp.code, 0);
+  assert.ok(feedsHelp.stdout.includes("Usage: miniflux-cli feeds"));
+  assert.ok(feedsHelp.stdout.includes("import-entry"));
+
+  const entriesHelp = await runCli(["entries"], env);
+  assert.equal(entriesHelp.code, 0);
+  assert.ok(entriesHelp.stdout.includes("Usage: miniflux-cli entries"));
+  assert.ok(entriesHelp.stdout.includes("mark"));
+});
+
+test("entries list --with-total implies JSON and --all stops cleanly with non-zero offset", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.path === "/v1/entries") {
+      const offset = Number(req.query.get("offset") ?? "0");
+      const limit = Number(req.query.get("limit") ?? "0");
+      const all = [1, 2, 3, 4].map((id) => ({ id, title: `E${id}` }));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ total: all.length, entries: all.slice(offset, offset + limit) }));
+    }
+  });
+
+  const withTotal = await runCli(["entries", "list", "--with-total", "--limit", "2"], env);
+  assert.equal(withTotal.code, 0);
+  const parsed = jsonOut(withTotal) as Record<string, unknown>;
+  assert.equal(parsed.total, 4);
+  assert.equal((parsed.entries as unknown[]).length, 2);
+
+  const pagedOffset = await runCli(
+    ["entries", "list", "--all", "--offset", "2", "--limit", "2", "--fields", "id"],
+    env,
+  );
+  assert.equal(pagedOffset.code, 0);
+  assert.deepEqual(jsonOut(pagedOffset), [{ id: 3 }, { id: 4 }]);
+  assert.equal(mock.to("/v1/entries").length, 2, "must not issue an extra request past total");
+});
+
+test("entries mark --ids-file accepts text, JSON array, and entries ids --with-total objects", async t => {
+  const { env, mock, dirs } = await setup(t, (_req, res) => {
+    res.writeHead(204);
+    res.end();
+  });
+
+  const idsFile = path.join(dirs.root, "ids.txt");
+  await writeFile(idsFile, "10, 11\n12\n", "utf8");
+
+  const fromFile = await runCli(["entries", "mark", "--status", "read", "--ids-file", idsFile, "--json"], env);
+  assert.equal(fromFile.code, 0);
+  assert.deepEqual(json(mock.to("/v1/entries")[0]), { entry_ids: [10, 11, 12], status: "read" });
+
+  const fromJsonArray = await runCli(
+    ["entries", "mark", "--starred", "--ids-file", "-", "--json"],
+    env,
+    { input: "[21, 22]\n" },
+  );
+  assert.equal(fromJsonArray.code, 0);
+  assert.deepEqual(json(mock.to("/v1/entries")[1]), { entry_ids: [21, 22], starred: true });
+
+  const fromWithTotal = await runCli(
+    ["entries", "mark", "--no-starred", "--ids-file", "-", "--json"],
+    env,
+    { input: JSON.stringify({ total: 2, entry_ids: [31, 32] }) },
+  );
+  assert.equal(fromWithTotal.code, 0);
+  assert.deepEqual(json(mock.to("/v1/entries")[2]), { entry_ids: [31, 32], starred: false });
+
+  const conflict = await runCli(
+    ["entries", "mark", "1", "--status", "read", "--ids-file", idsFile, "--json"],
+    env,
+  );
+  expectJsonError(conflict, 2, "not both");
+
+  const missingIds = await runCli(["entries", "mark", "--status", "read", "--json"], env);
+  expectJsonError(missingIds, 2, "Specify at least one entry ID");
+
+  const emptyStdin = await runCli(
+    ["entries", "mark", "--status", "read", "--ids-file", "-", "--json"],
+    env,
+    { input: "[]\n" },
+  );
+  expectJsonError(emptyStdin, 2, "No entry IDs provided");
+  assert.equal(mock.to("/v1/entries").length, 3);
+});
+
+test("validation rejects empty required strings, unsafe integers, and lists valid --fields", async t => {
+  const { env, mock } = await setup(t, (req, res) => {
+    if (req.path === "/v1/feeds/1/entries/import") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: 9 }));
+    } else if (req.path === "/v1/export") {
+      res.writeHead(200, { "content-type": "text/xml" });
+      res.end(`${OPML}\n`);
+    }
+  });
+
+  const unstarredImport = await runCli(
+    ["feeds", "import-entry", "1", "http://example.com/a", "--no-starred", "--json"],
+    env,
+  );
+  assert.equal(unstarredImport.code, 0);
+  assert.deepEqual(json(mock.to("/v1/feeds/1/entries/import")[0]), {
+    url: "http://example.com/a",
+    starred: false,
+  });
+
+  const exportWithNewline = await runCli(["export"], env);
+  assert.equal(exportWithNewline.code, 0);
+  assert.equal(exportWithNewline.stdout, `${OPML}\n`);
+
+  const beforeInvalid = mock.requests.length;
+  const invalidField = await runCli(["entries", "list", "--json", "--fields", "id,bogus"], env);
+  expectJsonError(invalidField, 2, "Valid fields:");
+
+  const cases: string[][] = [
+    ["feeds", "add", "   ", "--json"],
+    ["feeds", "update", "1", "--title", "", "--json"],
+    ["feeds", "update", "1", "--feed-url", "", "--json"],
+    ["feeds", "update", "1", "--site-url", " ", "--json"],
+    ["feeds", "import-entry", "1", "", "--json"],
+    ["categories", "create", "  ", "--json"],
+    ["categories", "rename", "1", "", "--json"],
+    ["categories", "update", "1", "--title", "", "--json"],
+    ["users", "get", "///", "--json"],
+    ["discover", "", "--json"],
+    ["entries", "get", "99999999999999999999", "--json"],
+    ["entries", "mark", "99999999999999999999", "--status", "read", "--json"],
+  ];
+  for (const args of cases) {
+    const res = await runCli(args, env);
+    expectJsonError(res, 2, "");
+  }
+  assert.equal(mock.requests.length, beforeInvalid, "invalid inputs must not send HTTP requests");
 });
