@@ -1,0 +1,598 @@
+/** Miniflux REST API client wrapper. */
+
+import { REDACTED } from "./redact.js";
+import { MinifluxAPIError } from "./errors.js";
+
+export interface MinifluxClientConfig {
+  url: string;
+  apiKey: string;
+}
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const HEALTH_TIMEOUT_MS = 5_000;
+
+interface RequestOptions {
+  method: string;
+  endpoint: string;
+  params?: Record<string, unknown> | null;
+  json?: unknown;
+  rawBody?: string;
+  contentType?: string;
+  timeoutMs?: number;
+}
+
+function paramToString(value: unknown): string {
+  if (typeof value === "boolean") return value ? "true" : "false";
+  return String(value);
+}
+
+/** Serialize query params: drop null/undefined and empty arrays; arrays repeat. */
+function serializeParams(
+  params?: Record<string, unknown> | null,
+): string {
+  if (!params) return "";
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === null || value === undefined) continue;
+    if (Array.isArray(value)) {
+      if (value.length === 0) continue;
+      for (const item of value) {
+        search.append(key, paramToString(item));
+      }
+      continue;
+    }
+    search.append(key, paramToString(value));
+  }
+  const qs = search.toString();
+  return qs ? `?${qs}` : "";
+}
+
+function truncate(s: string, n: number): string {
+  const chars = [...s];
+  return chars.length > n ? chars.slice(0, n).join("") : s;
+}
+
+export class MinifluxClient {
+  readonly config: MinifluxClientConfig;
+  readonly headers: Record<string, string>;
+  readonly baseUrl: string;
+  private readonly fetchImpl: FetchLike;
+
+  constructor(config: MinifluxClientConfig, opts?: { fetch?: FetchLike }) {
+    this.config = config;
+    this.headers = { "X-Auth-Token": config.apiKey };
+    this.baseUrl = config.url;
+    this.fetchImpl = opts?.fetch ?? ((input, init) => fetch(input, init));
+  }
+
+  private async requestRaw(opts: RequestOptions): Promise<Response> {
+    const url = `${this.baseUrl}${opts.endpoint}${serializeParams(opts.params)}`;
+    const headers: Record<string, string> = { ...this.headers };
+    if (opts.contentType) headers["Content-Type"] = opts.contentType;
+    const init: RequestInit = {
+      method: opts.method,
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    };
+    if (opts.json !== undefined) {
+      init.body = JSON.stringify(opts.json);
+      headers["Content-Type"] = "application/json";
+    } else if (opts.rawBody !== undefined) {
+      init.body = opts.rawBody;
+      if (opts.contentType) headers["Content-Type"] = opts.contentType;
+    }
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, init);
+    } catch (e) {
+      if (
+        e instanceof Error &&
+        (e.name === "TimeoutError" || e.name === "AbortError")
+      ) {
+        const seconds = Math.round(
+          (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000,
+        );
+        throw new Error(
+          `Miniflux API request timed out after ${seconds} seconds`,
+        );
+      }
+      throw e;
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      throw new MinifluxAPIError(
+        "Miniflux API redirect refused; configure the final server URL",
+      );
+    }
+
+    if (res.status >= 400) {
+      const text = await res.text();
+      let msg: string;
+      try {
+        const parsed = JSON.parse(text) as Record<string, unknown> | null;
+        if (
+          parsed !== null &&
+          typeof parsed === "object" &&
+          "error_message" in parsed
+        ) {
+          msg = String(parsed.error_message);
+        } else {
+          msg = text;
+        }
+      } catch {
+        msg = text || `HTTP ${res.status}`;
+      }
+      if (this.config.apiKey) {
+        msg = msg.split(this.config.apiKey).join(REDACTED);
+      }
+      throw new MinifluxAPIError(
+        `Miniflux API HTTP ${res.status}: ${truncate(msg, 300)}`,
+      );
+    }
+
+    return res;
+  }
+
+  private async request(opts: RequestOptions): Promise<unknown> {
+    const res = await this.requestRaw(opts);
+    if (res.status === 204) return { status: "success" };
+    const text = await res.text();
+    if (!text) return {};
+    return JSON.parse(text) as unknown;
+  }
+
+  // ========== Health & Version ==========
+
+  async healthcheck(): Promise<boolean> {
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/healthcheck`, {
+        method: "GET",
+        headers: {},
+        redirect: "manual",
+        signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+      });
+      if (res.status !== 200) return false;
+      const text = await res.text();
+      return text.trim() === "OK";
+    } catch {
+      return false;
+    }
+  }
+
+  getVersion(): Promise<Record<string, unknown>> {
+    return this.request({ method: "GET", endpoint: "/v1/version" }) as Promise<
+      Record<string, unknown>
+    >;
+  }
+
+  me(): Promise<Record<string, unknown>> {
+    return this.request({ method: "GET", endpoint: "/v1/me" }) as Promise<
+      Record<string, unknown>
+    >;
+  }
+
+  getIntegrationsStatus(): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: "/v1/integrations/status",
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== Feeds ==========
+
+  getFeeds(): Promise<unknown[]> {
+    return this.request({ method: "GET", endpoint: "/v1/feeds" }) as Promise<
+      unknown[]
+    >;
+  }
+
+  getFeed(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/feeds/${id}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  getFeedIcon(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/feeds/${id}/icon`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  getIcon(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/icons/${id}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  createFeed(
+    feedUrl: string,
+    opts?: {
+      categoryId?: number | null;
+      crawler?: boolean;
+      userAgent?: string | null;
+    },
+  ): Promise<Record<string, unknown>> {
+    const data: Record<string, unknown> = { feed_url: feedUrl };
+    if (opts?.categoryId) data["category_id"] = opts.categoryId;
+    if (opts?.crawler !== undefined) data["crawler"] = opts.crawler;
+    if (opts?.userAgent !== undefined) data["user_agent"] = opts.userAgent;
+    return this.request({
+      method: "POST",
+      endpoint: "/v1/feeds",
+      json: data,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  updateFeed(
+    feedId: number,
+    fields: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/feeds/${feedId}`,
+      json: fields,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  refreshFeed(feedId: number, force = false): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/feeds/${feedId}/refresh`,
+      params: force ? { force: "true" } : null,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  refreshAllFeeds(): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: "/v1/feeds/refresh",
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  deleteFeed(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "DELETE",
+      endpoint: `/v1/feeds/${id}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  markFeedEntriesRead(feedId: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/feeds/${feedId}/mark-all-as-read`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  getCategoryFeeds(id: number): Promise<unknown[]> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/categories/${id}/feeds`,
+    }) as Promise<unknown[]>;
+  }
+
+  // ========== Entries ==========
+
+  getEntries(
+    filters: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const params: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(filters)) {
+      if (value === null || value === undefined) continue;
+      params[key] = value;
+    }
+
+    const feedId = params["feed_id"];
+    delete params["feed_id"];
+    if (feedId) {
+      return this.request({
+        method: "GET",
+        endpoint: `/v1/feeds/${feedId}/entries`,
+        params,
+      }) as Promise<Record<string, unknown>>;
+    }
+
+    const categoryId = params["category_id"];
+    delete params["category_id"];
+    if (categoryId) {
+      return this.request({
+        method: "GET",
+        endpoint: `/v1/categories/${categoryId}/entries`,
+        params,
+      }) as Promise<Record<string, unknown>>;
+    }
+
+    return this.request({
+      method: "GET",
+      endpoint: "/v1/entries",
+      params,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  getEntry(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/entries/${id}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  getFeedEntry(
+    feedId: number,
+    entryId: number,
+  ): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/feeds/${feedId}/entries/${entryId}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  async updateEntry(
+    id: number,
+    changes: { title?: string; content?: string },
+  ): Promise<Record<string, unknown>> {
+    const data: Record<string, string> = {};
+    if (changes.title != null) data["title"] = changes.title;
+    if (changes.content != null) data["content"] = changes.content;
+    if (Object.keys(data).length === 0) {
+      throw new Error("Nothing to update: pass --title and/or --content");
+    }
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/entries/${id}`,
+      json: data,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  getEntryIds(filters: {
+    status?: string | null;
+    starred?: boolean | null;
+    offset?: number | null;
+    limit?: number | null;
+  }): Promise<Record<string, unknown>> {
+    const params: Record<string, unknown> = {};
+    if (filters.status != null) params["status"] = filters.status;
+    if (filters.starred != null) {
+      params["starred"] = filters.starred ? "true" : "false";
+    }
+    if (filters.offset != null) params["offset"] = filters.offset;
+    if (filters.limit != null) params["limit"] = filters.limit;
+    return this.request({
+      method: "GET",
+      endpoint: "/v1/entries/ids",
+      params,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  updateEntries(
+    entryIds: number[],
+    status: string,
+  ): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: "/v1/entries",
+      json: { entry_ids: entryIds, status },
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  toggleBookmark(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/entries/${id}/bookmark`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  fetchEntryContent(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/entries/${id}/fetch-content`,
+      params: { update_content: "false" },
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  saveEntry(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "POST",
+      endpoint: `/v1/entries/${id}/save`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== Categories ==========
+
+  getCategories(): Promise<unknown[]> {
+    return this.request({
+      method: "GET",
+      endpoint: "/v1/categories",
+    }) as Promise<unknown[]>;
+  }
+
+  createCategory(title: string): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "POST",
+      endpoint: "/v1/categories",
+      json: { title },
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  updateCategory(id: number, title: string): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/categories/${id}`,
+      json: { title },
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  deleteCategory(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "DELETE",
+      endpoint: `/v1/categories/${id}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  refreshCategory(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/categories/${id}/refresh`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  markCategoryEntriesRead(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/categories/${id}/mark-all-as-read`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== Users ==========
+
+  getUsers(): Promise<unknown[]> {
+    return this.request({ method: "GET", endpoint: "/v1/users" }) as Promise<
+      unknown[]
+    >;
+  }
+
+  getUser(idOrUsername: number | string): Promise<Record<string, unknown>> {
+    const lookup = String(idOrUsername).replace(/^\/+|\/+$/g, "");
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/users/${lookup}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  createUser(
+    username: string,
+    password: string,
+    isAdmin = false,
+  ): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "POST",
+      endpoint: "/v1/users",
+      json: { username, password, is_admin: isAdmin },
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  updateUser(
+    id: number,
+    changes: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/users/${id}`,
+      json: changes,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  deleteUser(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "DELETE",
+      endpoint: `/v1/users/${id}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  markUserEntriesRead(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/users/${id}/mark-all-as-read`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== OPML Import/Export ==========
+
+  async exportOpml(): Promise<string> {
+    const res = await this.requestRaw({
+      method: "GET",
+      endpoint: "/v1/export",
+    });
+    return res.text();
+  }
+
+  importOpml(opmlContent: string): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "POST",
+      endpoint: "/v1/import",
+      rawBody: opmlContent,
+      contentType: "application/xml",
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== API Keys ==========
+
+  getApiKeys(): Promise<unknown[]> {
+    return this.request({
+      method: "GET",
+      endpoint: "/v1/api-keys",
+    }) as Promise<unknown[]>;
+  }
+
+  createApiKey(description = ""): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "POST",
+      endpoint: "/v1/api-keys",
+      json: { description },
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  deleteApiKey(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "DELETE",
+      endpoint: `/v1/api-keys/${id}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== Counters ==========
+
+  getCounters(): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: "/v1/feeds/counters",
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== Discover ==========
+
+  discover(url: string): Promise<unknown[]> {
+    return this.request({
+      method: "POST",
+      endpoint: "/v1/discover",
+      json: { url },
+    }) as Promise<unknown[]>;
+  }
+
+  // ========== History ==========
+
+  flushHistory(): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "PUT",
+      endpoint: "/v1/flush-history",
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  // ========== Enclosures ==========
+
+  getEnclosure(id: number): Promise<Record<string, unknown>> {
+    return this.request({
+      method: "GET",
+      endpoint: `/v1/enclosures/${id}`,
+    }) as Promise<Record<string, unknown>>;
+  }
+
+  updateEnclosure(
+    id: number,
+    mediaProgression?: number | null,
+  ): Promise<Record<string, unknown>> {
+    const data: Record<string, unknown> = {};
+    if (mediaProgression != null) {
+      data["media_progression"] = mediaProgression;
+    }
+    return this.request({
+      method: "PUT",
+      endpoint: `/v1/enclosures/${id}`,
+      json: data,
+    }) as Promise<Record<string, unknown>>;
+  }
+}

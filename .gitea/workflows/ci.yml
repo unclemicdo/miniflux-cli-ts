@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check toolchain versions
+        run: |
+          node --version
+          npm --version
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Smoke test CLI help
+        run: node dist/bin.js --help
+
+      - name: Local Miniflux read-only smoke test
+        env:
+          MINIFLUX_URL: ${{ secrets.MINIFLUX_URL }}
+          MINIFLUX_API_KEY: ${{ secrets.MINIFLUX_API_KEY }}
+        run: |
+          if [ -z "$MINIFLUX_URL" ] || [ -z "$MINIFLUX_API_KEY" ]; then
+            echo "::error::Secrets MINIFLUX_URL and MINIFLUX_API_KEY must be configured to run the local Miniflux smoke test"
+            exit 1
+          fi
+
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          node dist/bin.js --json health > "$tmpdir/health.json"
+          node -e '
+            const h = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            if (!h || (h.status !== "ok" && h.status !== "healthy") || typeof h.url !== "string" || !h.url) {
+              console.error("unexpected health response shape");
+              process.exit(1);
+            }
+          ' "$tmpdir/health.json"
+
+          node dist/bin.js --json me > "$tmpdir/me.json"
+          node -e '
+            const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            if (!m || typeof m !== "object" || !("id" in m) || !("username" in m)) {
+              console.error("unexpected me response shape");
+              process.exit(1);
+            }
+          ' "$tmpdir/me.json"
+
+          node dist/bin.js --json entries list --limit 1 --metadata-only --with-total > "$tmpdir/entries.json"
+          node -e '
+            const fs = require("fs");
+            const e = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const bad = (o) => Object.keys(o).some((k) =>
+              ["password", "api_key", "token", "cookie", "apprise_service_urls"].includes(k.toLowerCase()));
+            if (!e || typeof e !== "object" || !Number.isFinite(e.total) ||
+                !Number.isFinite(e.limit) || !Number.isFinite(e.offset) || !Array.isArray(e.entries) ||
+                e.entries.length > 1 || e.entries.some((x) => !x || typeof x !== "object" || bad(x))) {
+              console.error("unexpected entries response shape");
+              process.exit(1);
+            }
+          ' "$tmpdir/entries.json"
+
+          echo "Local Miniflux smoke test passed"
