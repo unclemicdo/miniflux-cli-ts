@@ -843,3 +843,81 @@ test("client accepts an injected fetch implementation", async t => {
   assert.equal(calls, 1);
   assert.equal(mock.requests.length, 0, "custom fetch must bypass the mock server");
 });
+
+test("emitTable sanitizes control whitespace in text mode only", async () => {
+  const text = await captureStdout(() =>
+    emitTable(["Title"], [["Line 1\nLine 2\tTab"]], "", { json: false }),
+  );
+  assert.ok(text.includes("Line 1 Line 2 Tab"));
+  assert.ok(!text.includes("Line 1\nLine 2"));
+
+  const asJson = await captureStdout(() =>
+    emitTable(["Title"], [["Line 1\nLine 2"]], "", { json: true }),
+  );
+  assert.deepEqual(JSON.parse(asJson), [{ Title: "Line 1\nLine 2" }]);
+});
+
+test("client.getUser encodes unsafe path characters and rejects empty lookup", async t => {
+  const mock = await makeMock(t);
+  const client = makeClient(mock);
+
+  await assert.rejects(() => client.getUser(""), /must not be empty/);
+  await assert.rejects(() => client.getUser("///"), /must not be empty/);
+  assert.equal(mock.requests.length, 0);
+
+  await client.getUser("../feeds");
+  assert.equal(mock.requests.length, 1);
+  assert.equal(mock.requests[0].rawUrl, "/v1/users/..%2Ffeeds");
+});
+
+test("client.fetchEntryContent does not retry when updateContent=true", async () => {
+  let readCalls = 0;
+  const readClient = new MinifluxClient(
+    { url: "http://example.invalid", apiKey: API_KEY, retries: 1 },
+    {
+      fetch: async () => {
+        readCalls += 1;
+        if (readCalls === 1) return new Response("temp", { status: 503 });
+        return new Response(JSON.stringify({ content: "<p>ok</p>" }), { status: 200 });
+      },
+    },
+  );
+  assert.deepEqual(await readClient.fetchEntryContent(1, false), { content: "<p>ok</p>" });
+  assert.equal(readCalls, 2);
+
+  let mutateCalls = 0;
+  const mutateClient = new MinifluxClient(
+    { url: "http://example.invalid", apiKey: API_KEY, retries: 2 },
+    {
+      fetch: async () => {
+        mutateCalls += 1;
+        return new Response(JSON.stringify({ error_message: "down" }), { status: 503 });
+      },
+    },
+  );
+  await assert.rejects(() => mutateClient.fetchEntryContent(1, true), /HTTP 503/);
+  assert.equal(mutateCalls, 1);
+});
+
+test("client includes network error cause details and redacts secrets", async () => {
+  const client = new MinifluxClient(
+    { url: "http://example.invalid", apiKey: API_KEY },
+    {
+      fetch: async () => {
+        throw new TypeError("fetch failed", {
+          cause: new Error(`connect ECONNREFUSED ${API_KEY}`),
+        });
+      },
+    },
+  );
+  await assert.rejects(
+    () => client.getVersion(),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes("fetch failed: connect ECONNREFUSED"));
+      assert.ok(err.message.includes(REDACTED));
+      assert.ok(!err.message.includes(API_KEY));
+      return true;
+    },
+  );
+});

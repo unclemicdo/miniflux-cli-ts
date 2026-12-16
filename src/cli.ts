@@ -114,7 +114,9 @@ function parseEntryFields(value: string): string[] {
   }
   const unknown = fields.filter((field) => !ENTRY_OUTPUT_FIELDS[field]);
   if (unknown.length > 0) {
-    throw new UsageError(`Unknown entry field(s): ${unknown.join(", ")}`);
+    throw new UsageError(
+      `Unknown entry field(s): ${unknown.join(", ")}. Valid fields: ${Object.keys(ENTRY_OUTPUT_FIELDS).join(", ")}`,
+    );
   }
   return [...new Set(fields)];
 }
@@ -138,6 +140,9 @@ function intParser(min?: number, max?: number): (value: string) => number {
       throw new InvalidArgumentError(`'${value}' is not a valid integer`);
     }
     const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed)) {
+      throw new InvalidArgumentError(`'${value}' is outside the safe integer range`);
+    }
     if (min !== undefined && parsed < min) {
       throw new InvalidArgumentError(`'${value}' must be >= ${min}`);
     }
@@ -149,6 +154,60 @@ function intParser(min?: number, max?: number): (value: string) => number {
 }
 
 const idParser = intParser(1);
+
+function parseEntryId(value: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new UsageError(`'${value}' is not a valid entry ID`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new UsageError(`'${value}' is not a valid entry ID`);
+  }
+  return parsed;
+}
+
+function parseEntryIdsText(raw: string): number[] {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new UsageError("No entry IDs provided");
+  }
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new UsageError("Invalid JSON in entry IDs input");
+    }
+    const items = Array.isArray(parsed)
+      ? parsed
+      : parsed !== null &&
+          typeof parsed === "object" &&
+          Array.isArray((parsed as Record<string, unknown>).entry_ids)
+        ? ((parsed as Record<string, unknown>).entry_ids as unknown[])
+        : null;
+    if (items === null) {
+      throw new UsageError("Expected a JSON array of entry IDs or an object with entry_ids");
+    }
+    if (items.length === 0) {
+      throw new UsageError("No entry IDs provided");
+    }
+    return items.map((item) => {
+      if (typeof item === "number") {
+        if (!Number.isSafeInteger(item) || item <= 0) {
+          throw new UsageError(`'${String(item)}' is not a valid entry ID`);
+        }
+        return item;
+      }
+      if (typeof item === "string") return parseEntryId(item.trim());
+      throw new UsageError(`'${String(item)}' is not a valid entry ID`);
+    });
+  }
+  const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+  if (tokens.length === 0) {
+    throw new UsageError("No entry IDs provided");
+  }
+  return tokens.map(parseEntryId);
+}
 
 function floatParser(min: number, max: number): (value: string) => number {
   return (value: string): number => {
@@ -603,8 +662,11 @@ function buildUserFields(opts: UserUpdateOpts): Record<string, unknown> {
 }
 
 export async function runCli(argv: string[]): Promise<number> {
-  const compactMode = argv.includes("--compact") || argv.includes("--ndjson");
-  const jsonMode = argv.includes("--json") || compactMode;
+  const doubleDash = argv.indexOf("--");
+  const optionArgs = doubleDash === -1 ? argv : argv.slice(0, doubleDash);
+  const compactMode = optionArgs.includes("--compact") || optionArgs.includes("--ndjson");
+  const jsonMode = optionArgs.includes("--json") || compactMode;
+  setJsonOutputFormat({ compact: false, ndjson: false });
   const secrets = collectArgvSecrets(argv);
   const envKey = process.env.MINIFLUX_API_KEY;
   if (envKey) secrets.push(envKey);
@@ -747,19 +809,8 @@ export async function runCli(argv: string[]): Promise<number> {
   program
     .name("miniflux-cli")
     .description(
-      "Agent-native CLI for Miniflux RSS reader.\n\n" +
-        "Commands:\n" +
-        "  feeds       - Manage RSS subscriptions and feed-scoped entries\n" +
-        "  entries     - Read and manage articles\n" +
-        "  categories  - Organize feeds into categories\n" +
-        "  users       - User management (admin)\n" +
-        "  discover    - Find feeds from URLs\n" +
-        "  export      - Export subscriptions as OPML\n" +
-        "  import      - Import subscriptions from OPML\n" +
-        "  counters    - Get read/unread statistics\n" +
-        "  enclosures  - Read and update enclosure playback position\n" +
-        "  config      - Configure connection settings\n\n" +
-        "Use --json flag for machine-readable output.",
+      "Command-line client for the Miniflux RSS reader (/v1 REST API).\n" +
+        "Use --json, --compact, or --ndjson for machine-readable output.",
     )
     .version(VERSION, "--version", "Output the CLI version number.")
     .option("--json", "Output in JSON format.")
@@ -793,17 +844,22 @@ export async function runCli(argv: string[]): Promise<number> {
     });
   });
 
-  program.exitOverride((err) => {
-    if (err.code === "commander.helpDisplayed" || err.code === "commander.version") {
-      throw new ExitError(0);
+  function attachExitOverride(cmd: Command): void {
+    cmd.exitOverride((err) => {
+      if (err.code === "commander.helpDisplayed" || err.code === "commander.version") {
+        throw new ExitError(0);
+      }
+      if (err.code === "commander.help") {
+        // No subcommand was given: print this command's help to stdout and exit 0.
+        process.stdout.write(cmd.helpInformation());
+        throw new ExitError(0);
+      }
+      throw new UsageError(err.message.replace(/^error:\s*/, ""));
+    });
+    for (const sub of cmd.commands) {
+      attachExitOverride(sub);
     }
-    if (err.code === "commander.help") {
-      // No subcommand was given: print help to stdout and exit 0.
-      process.stdout.write(program.helpInformation());
-      throw new ExitError(0);
-    }
-    throw new UsageError(err.message.replace(/^error:\s*/, ""));
-  });
+  }
 
   // ========== Health & Info ==========
 
@@ -881,6 +937,9 @@ export async function runCli(argv: string[]): Promise<number> {
     .argument("<url>", "Feed URL.");
   addFeedFieldOptions(feedAdd, false);
   feedAdd.action(async (url: string, opts: FeedFieldOpts) => {
+    if (url.trim() === "") {
+      throw new UsageError("Feed URL must not be empty");
+    }
     const fields = await resolveFeedFields(opts);
     const client = await getClient();
     const result = await client.createFeed(url, fields);
@@ -895,6 +954,15 @@ export async function runCli(argv: string[]): Promise<number> {
     .argument("<feed_id>", "Feed ID.", idParser);
   addFeedFieldOptions(feedUpdate, true);
   feedUpdate.action(async (feedId: number, opts: FeedFieldOpts) => {
+    if (opts.title !== undefined && opts.title.trim() === "") {
+      throw new UsageError("--title must not be empty");
+    }
+    if (opts.feedUrl !== undefined && opts.feedUrl.trim() === "") {
+      throw new UsageError("--feed-url must not be empty");
+    }
+    if (opts.siteUrl !== undefined && opts.siteUrl.trim() === "") {
+      throw new UsageError("--site-url must not be empty");
+    }
     const fields = await resolveFeedFields(opts);
     if (Object.keys(fields).length === 0) {
       throw new UsageError("Nothing to update: pass at least one feed field option");
@@ -974,8 +1042,9 @@ export async function runCli(argv: string[]): Promise<number> {
     .option("--author <author>", "Entry author.")
     .option("--comments-url <url>", "Comments URL.")
     .option("--published-at <ts>", "Publication Unix timestamp in seconds.", intParser(0))
-    .option("--status <status>", "Entry status.", choiceParser(["read", "unread"]))
+    .option("--status <status>", "Entry status (read or unread).", choiceParser(["read", "unread"]))
     .option("--starred", "Mark the imported entry as starred.")
+    .option("--no-starred", "Mark the imported entry as unstarred.")
     .option("--tag <tag>", "Entry tag (repeatable).", collectText, [])
     .option("--external-id <id>", "Deduplication key (defaults to the URL).")
     .action(
@@ -995,6 +1064,9 @@ export async function runCli(argv: string[]): Promise<number> {
           externalId?: string;
         },
       ) => {
+        if (url.trim() === "") {
+          throw new UsageError("Entry URL must not be empty");
+        }
         if (opts.content !== undefined && opts.contentFile !== undefined) {
           throw new UsageError("Use either --content or --content-file, not both");
         }
@@ -1009,7 +1081,7 @@ export async function runCli(argv: string[]): Promise<number> {
         if (opts.commentsUrl !== undefined) fields["comments_url"] = opts.commentsUrl;
         if (opts.publishedAt !== undefined) fields["published_at"] = opts.publishedAt;
         if (opts.status !== undefined) fields["status"] = opts.status;
-        if (opts.starred) fields["starred"] = true;
+        if (opts.starred !== undefined) fields["starred"] = opts.starred;
         if (opts.tag.length > 0) fields["tags"] = opts.tag;
         if (opts.externalId !== undefined) fields["external_id"] = opts.externalId;
         const client = await getClient();
@@ -1026,16 +1098,16 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const entries = program.command("entries").description("Read and manage articles.");
 
-  const entriesList = entries.command("list").description("List entries with filters.");
+  const entriesList = entries.command("list").description("List entries with filters (defaults: limit 50, published_at desc).");
   addEntryFilterOptions(entriesList);
   entriesList
-    .option("--limit <n>", "Max results per page (1-1000).", intParser(1, 1000))
+    .option("--limit <n>", "Max results per page (1-1000, default 50).", intParser(1, 1000))
     .option("--offset <n>", "Offset for pagination.", intParser(0))
     .option("--all", "Fetch all matching entries by paging (bounded by --max-items).")
     .option("--max-items <n>", "Maximum entries to collect with --all (default 1000).", intParser(1))
-    .option("--with-total", "JSON object with total, limit, offset and entries.")
+    .option("--with-total", "JSON object with total, limit, offset and entries (implies --json).")
     .option("--metadata-only", "Omit article body and attachments.")
-    .option("--fields <fields>", "Comma-separated client-side entry fields to include.")
+    .option("--fields <fields>", "Comma-separated client-side entry fields to include (implies --json).")
     .option("--raw", "Output raw API entries (no Markdown conversion, full feed).")
     .option("--no-markdown", "Keep HTML content instead of converting it to Markdown.")
     .option("--full-feed", "Keep the full nested feed object.")
@@ -1070,7 +1142,7 @@ export async function runCli(argv: string[]): Promise<number> {
           direction: opts.direction ?? "desc",
         });
         validateEntryFilterBounds(filters);
-        const json = jsonOut() || opts.fields !== undefined;
+        const json = jsonOut() || opts.fields !== undefined || Boolean(opts.withTotal);
         const client = await getClient();
         let rawEntries: Record<string, unknown>[] = [];
         let total = 0;
@@ -1092,7 +1164,7 @@ export async function runCli(argv: string[]): Promise<number> {
             if (
               entries.length === 0 ||
               entries.length < pageSize ||
-              (total > 0 && rawEntries.length >= total)
+              (total > 0 && currentOffset >= total)
             ) {
               break;
             }
@@ -1208,24 +1280,32 @@ export async function runCli(argv: string[]): Promise<number> {
   entries
     .command("mark")
     .description("Mark entries as read/unread and/or starred/unstarred.")
-    .argument("<entry_ids...>", "Entry IDs.")
-    .option("--status <status>", "New status.", choiceParser(["read", "unread"]))
+    .argument("[entry_ids...]", "Entry IDs (or use --ids-file).")
+    .option(
+      "--ids-file <path>",
+      "Read entry IDs from a file, or '-' for stdin (whitespace/comma-separated or JSON array).",
+    )
+    .option("--status <status>", "New status (read or unread).", choiceParser(["read", "unread"]))
     .option("--starred", "Set starred to true.")
     .option("--no-starred", "Set starred to false.")
     .action(
       async (
         rawEntryIds: string[],
-        opts: { status?: string; starred?: boolean },
+        opts: { status?: string; starred?: boolean; idsFile?: string },
       ) => {
         if (opts.status === undefined && opts.starred === undefined) {
           throw new UsageError("Specify --status and/or --starred/--no-starred");
         }
-        const entryIds = rawEntryIds.map((value) => {
-          if (!/^\d+$/.test(value) || Number(value) <= 0) {
-            throw new UsageError(`'${value}' is not a valid entry ID`);
-          }
-          return Number(value);
-        });
+        if (rawEntryIds.length > 0 && opts.idsFile !== undefined) {
+          throw new UsageError("Use either entry_ids arguments or --ids-file, not both");
+        }
+        if (rawEntryIds.length === 0 && opts.idsFile === undefined) {
+          throw new UsageError("Specify at least one entry ID or --ids-file");
+        }
+        const entryIds =
+          opts.idsFile !== undefined
+            ? parseEntryIdsText(await readTextInput(opts.idsFile, "entry IDs"))
+            : rawEntryIds.map(parseEntryId);
         const changes: { status?: string; starred?: boolean } = {};
         if (opts.status !== undefined) changes.status = opts.status;
         if (opts.starred !== undefined) changes.starred = opts.starred;
@@ -1241,7 +1321,9 @@ export async function runCli(argv: string[]): Promise<number> {
 
   entries
     .command("star")
-    .description("Toggle (star/unstar) an entry.")
+    .description(
+      "Toggle starred state of an entry (use 'entries mark --starred/--no-starred' to set explicitly).",
+    )
     .argument("<entry_id>", "Entry ID.", idParser)
     .action(async (entryId: number) => {
       const client = await getClient();
@@ -1310,7 +1392,7 @@ export async function runCli(argv: string[]): Promise<number> {
         typeof shareCode === "string" && shareCode
           ? {
               ...result,
-              share_url: `${client.config.url}/share/${encodeURIComponent(shareCode)}`,
+              share_url: `${client.baseUrl}/share/${encodeURIComponent(shareCode)}`,
             }
           : result;
       emit(output, { json: jsonOut(), message: `✓ Shared entry ${entryId}` });
@@ -1359,6 +1441,9 @@ export async function runCli(argv: string[]): Promise<number> {
     .argument("<title>", "Category title.")
     .option("--hide-globally", "Hide the category from the global unread list.")
     .action(async (title: string, opts: { hideGlobally?: boolean }) => {
+      if (title.trim() === "") {
+        throw new UsageError("Category title must not be empty");
+      }
       const client = await getClient();
       const result = await client.createCategory(title, {
         hideGlobally: opts.hideGlobally,
@@ -1374,6 +1459,9 @@ export async function runCli(argv: string[]): Promise<number> {
     .option("--hide-globally", "Hide the category from the global unread list.")
     .option("--no-hide-globally", "Show the category in the global unread list.")
     .action(async (categoryId: number, title: string, opts: { hideGlobally?: boolean }) => {
+      if (title.trim() === "") {
+        throw new UsageError("Category title must not be empty");
+      }
       const fields: Record<string, unknown> = { title };
       if (opts.hideGlobally !== undefined) fields["hide_globally"] = opts.hideGlobally;
       const client = await getClient();
@@ -1389,6 +1477,9 @@ export async function runCli(argv: string[]): Promise<number> {
     .option("--hide-globally", "Hide the category from the global unread list.")
     .option("--no-hide-globally", "Show the category in the global unread list.")
     .action(async (categoryId: number, opts: { title?: string; hideGlobally?: boolean }) => {
+      if (opts.title !== undefined && opts.title.trim() === "") {
+        throw new UsageError("--title must not be empty");
+      }
       const fields: Record<string, unknown> = {};
       if (opts.title !== undefined) fields["title"] = opts.title;
       if (opts.hideGlobally !== undefined) fields["hide_globally"] = opts.hideGlobally;
@@ -1437,7 +1528,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
   // ========== Users ==========
 
-  const users = program.command("users").description("User management (admin only).");
+  const users = program.command("users").description("Manage users (most commands require admin).");
 
   users
     .command("list")
@@ -1496,8 +1587,12 @@ export async function runCli(argv: string[]): Promise<number> {
     .description("Get user by numeric ID or username.")
     .argument("<user_id_or_username>", "User ID or username.")
     .action(async (idOrUsername: string) => {
+      const lookup = idOrUsername.replace(/^\/+|\/+$/g, "").trim();
+      if (!lookup) {
+        throw new UsageError("User ID or username must not be empty");
+      }
       const client = await getClient();
-      emit(await client.getUser(idOrUsername), { json: jsonOut() });
+      emit(await client.getUser(lookup), { json: jsonOut() });
     });
 
   const userUpdate = users.command("update").description("Update user settings.")
@@ -1577,6 +1672,9 @@ export async function runCli(argv: string[]): Promise<number> {
           disableHttp2?: boolean;
         },
       ) => {
+        if (url.trim() === "") {
+          throw new UsageError("Site URL must not be empty");
+        }
         if (opts.cookie !== undefined && opts.cookieFile !== undefined) {
           throw new UsageError("Use either --cookie or --cookie-file, not both");
         }
@@ -1628,7 +1726,7 @@ export async function runCli(argv: string[]): Promise<number> {
       } else if (jsonOut()) {
         emit(opml, { json: true });
       } else {
-        process.stdout.write(opml + "\n");
+        process.stdout.write(opml.endsWith("\n") ? opml : `${opml}\n`);
       }
     });
 
@@ -1845,6 +1943,7 @@ export async function runCli(argv: string[]): Promise<number> {
         const client = await getClient();
         const result = await client.createApiKey(opts.description);
         const token = typeof result?.token === "string" ? result.token : "";
+        if (token) secrets.push(token);
         if (tokenFile !== undefined) {
           if (!token) throw new Error("API key response did not include a token");
           if (tokenHandle) {
@@ -1880,6 +1979,8 @@ export async function runCli(argv: string[]): Promise<number> {
     });
 
   // ========== Entry point ==========
+
+  attachExitOverride(program);
 
   try {
     await program.parseAsync(argv, { from: "user" });

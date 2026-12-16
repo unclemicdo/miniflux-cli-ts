@@ -995,7 +995,7 @@ test("Miniflux CLI real-instance E2E acceptance", { skip: SKIP }, async (t) => {
   assertNoSecrets(createdKey, [E2E_API_KEY], "api-keys create");
 
   const keys = await json<Record<string, unknown>[]>(["api-keys", "list", "--json"]);
-  assert.ok(keys.some((row) => Number(row.ID) === generatedKeyId && row.Description === keyDescription));
+  assert.ok(keys.some((row) => Number(row.id) === generatedKeyId && row.description === keyDescription));
   assertNoSecrets(keys, [E2E_API_KEY], "api-keys list");
 
   const deletedKey = await json<Record<string, unknown>>([
@@ -1007,7 +1007,7 @@ test("Miniflux CLI real-instance E2E acceptance", { skip: SKIP }, async (t) => {
   assert.equal(typeof deletedKey, "object");
   createdKeyIds.splice(createdKeyIds.indexOf(generatedKeyId), 1);
   const keysAfterDelete = await json<Record<string, unknown>[]>(["api-keys", "list", "--json"]);
-  assert.ok(!keysAfterDelete.some((row) => Number(row.ID) === generatedKeyId));
+  assert.ok(!keysAfterDelete.some((row) => Number(row.id) === generatedKeyId));
   t.diagnostic("api-keys create/list/delete and redaction passed");
 
   // 11. Export / import OPML, counters

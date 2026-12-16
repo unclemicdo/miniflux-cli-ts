@@ -46,8 +46,9 @@ behavior and keep implementation details here.
   key wins when both are configured.
 - HTTP semantics: non-2xx throws `MinifluxAPIError` and parses JSON
   `error_message`; redirects are refused (never followed); `204` becomes
-  `{status:"success"}`; empty `200`/`202` bodies become `{}`; only `GET`
-  requests retry (408/429/5xx, timeouts, network errors) with backoff.
+  `{status:"success"}`; empty `200`/`202` bodies become `{}`; only non-mutating
+  `GET` requests retry (408/429/5xx, timeouts, network errors; `fetch-content`
+  with `update_content=true` is excluded) with backoff.
 - CLI validation runs before any network request. `UsageError` exits `2`;
   runtime/API failures exit `1`. In JSON mode errors go to stdout as
   `{"error_message":"..."}`; non-JSON errors go to stderr. Prompts always go to
@@ -66,8 +67,9 @@ behavior and keep implementation details here.
   invocation; reject inline/file and double-`-` conflicts as usage errors.
 - Entry formatting belongs in `markdown.ts`; `entries list`/`get`/`update` output
   modes are `--raw`, `--no-markdown`, `--full-feed`, and `--fields`. The
-  `--fields` whitelist must track official Entry object fields, and `--fields`
-  on `entries list` implies JSON and conflicts with `--metadata-only`.
+  `--fields` whitelist must track official Entry object fields; on `entries list`,
+  `--fields` and `--with-total` imply JSON, and `--fields` conflicts with
+  `--metadata-only`.
 - Destructive commands (`feeds delete`, `categories delete`, `users delete`,
   `flush-history`) prompt for confirmation, except JSON mode requires `--force`
   and exits `2` without it.

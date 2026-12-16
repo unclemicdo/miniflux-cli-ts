@@ -83,6 +83,10 @@ interface TableOptions {
 
 const MAX_COLUMN_WIDTH = 50;
 
+function sanitizeCell(value: unknown): string {
+  return String(value ?? "").replace(/[\r\n\t]+/g, " ");
+}
+
 function codepointLength(s: string): number {
   return [...s].length;
 }
@@ -126,14 +130,14 @@ export function emitTable(
   const widths = headers.map((_header, i) => {
     let width = 0;
     for (const row of [headers as unknown[], ...rows]) {
-      width = Math.max(width, codepointLength(String(row[i] ?? "")));
+      width = Math.max(width, codepointLength(sanitizeCell(row[i])));
     }
     return Math.min(width, MAX_COLUMN_WIDTH);
   });
 
   const renderRow = (row: readonly unknown[]): string =>
     widths
-      .map((w, i) => padCodepoints(truncateCodepoints(String(row[i] ?? ""), w), w))
+      .map((w, i) => padCodepoints(truncateCodepoints(sanitizeCell(row[i]), w), w))
       .join(" │ ");
 
   out += `\n  ${renderRow(headers)}\n`;
