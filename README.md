@@ -7,7 +7,7 @@ only destructive confirmations and hidden password prompts read stdin.
 
 ## Requirements
 
-- Node.js **20 or later**.
+- Node.js **22 or later**.
 - A reachable Miniflux server and an API key from *Settings → API keys*.
 - HTTP Basic Auth can be used as a fallback when no API key is configured.
 
@@ -272,9 +272,12 @@ Create an admin API key in the disposable web UI or via the API, then run
 
 ## Platform support
 
-Linux behavior is verified locally and in CI. Windows and macOS are supported by
-the Node.js toolchain and CI matrix, but native behavior there has not been fully
-verified yet; path handling and TTY prompts may differ.
+Unit tests, mock-server CLI tests, and package install smoke tests are verified
+in CI on Linux, macOS, and Windows across active Node.js LTS releases (22, 24,
+and 26). Real-instance E2E acceptance is verified on Linux. On Windows,
+interactive TTY prompts (such as hidden password entry) are not covered by
+headless CI, and POSIX `0600` permissions on `config save` / `api-keys create
+--token-file` do not enforce NTFS ACLs.
 
 ## License
 
