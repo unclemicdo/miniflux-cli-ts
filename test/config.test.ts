@@ -211,13 +211,14 @@ test("resolveConfig: MINIFLUX_CONFIG env selects the file, must exist", async t 
 
 test("resolveConfig: default path is loaded silently when present", async t => {
   const dirs = await withDirs(t);
-  const defaultPath = path.join(dirs.xdg, "miniflux-cli", "config.json");
+  const env = envOf({ XDG_CONFIG_HOME: dirs.xdg, APPDATA: dirs.appdata });
+  const defaultPath = defaultConfigPath(process.platform, env, dirs.home);
   await mkdir(path.dirname(defaultPath), { recursive: true });
   await writeFile(defaultPath, JSON.stringify({ url: "http://default-url", api_key: "default-key" }), "utf8");
 
   const resolved = await resolveConfig({
-    env: envOf({ XDG_CONFIG_HOME: dirs.xdg }),
-    platform: "linux",
+    env,
+    platform: process.platform,
     homedir: dirs.home,
   });
   assert.equal(resolved.url, "http://default-url");
