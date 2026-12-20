@@ -9,13 +9,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-function run(cmd: string, args: string[]): string {
+function run(cmd: string, args: string[], opts: { cwd?: string } = {}): string {
   const isWin = process.platform === "win32";
   const quoteArg = (value: string): string =>
     isWin && /\s/.test(value) ? `"${value}"` : value;
   const result = spawnSync(quoteArg(cmd), args.map(quoteArg), {
     encoding: "utf8",
     shell: isWin,
+    cwd: opts.cwd,
   });
   assert.equal(
     result.status,
@@ -33,7 +34,13 @@ test("npm pack ships English README/CHANGELOG and excludes locale READMEs", asyn
       const pack = run("npm", ["pack", "--pack-destination", dir, "--ignore-scripts"]);
       const tarballLine = pack.trim().split(/\r?\n/).pop()?.trim() ?? "";
       const tgz = path.join(dir, path.basename(tarballLine));
-      const files = run("tar", ["-tzf", tgz]).trim().split(/\r?\n/).filter(Boolean).sort();
+      const files = run("tar", ["-tzf", path.basename(tgz)], {
+        cwd: dir,
+      })
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .sort();
       assert.ok(files.includes("package/README.md"));
       assert.ok(files.includes("package/CHANGELOG.md"));
       assert.ok(files.includes("package/LICENSE"));
