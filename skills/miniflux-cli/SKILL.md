@@ -22,7 +22,7 @@ on every scripted call.
 If `miniflux-cli` is missing from `PATH` (Node.js 22+):
 
 ```sh
-npm install -g miniflux-cli
+npm install -g @unclemicdo/miniflux-cli
 ```
 
 ```sh

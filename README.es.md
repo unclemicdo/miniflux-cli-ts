@@ -31,7 +31,7 @@ Hace falta **Node.js 22+** y un servidor Miniflux accesible. Crea una clave API
 en *Settings → API keys* (o HTTP Basic Auth si no hay clave).
 
 ```sh
-npm install -g miniflux-cli
+npm install -g @unclemicdo/miniflux-cli
 export MINIFLUX_URL="https://miniflux.example.com"
 export MINIFLUX_API_KEY="<api-key>"
 
@@ -44,7 +44,7 @@ Desde un checkout del código (el tarball de npm solo incluye `dist`,
 `README.md`, `LICENSE` y `skills`):
 
 ```sh
-npm ci && npm pack && npm install -g ./miniflux-cli-*.tgz
+npm ci && npm pack && npm install -g ./unclemicdo-miniflux-cli-*.tgz
 ```
 
 ## Para agentes de código
@@ -56,8 +56,8 @@ update` refresque el skill:
 ```sh
 # after npm install -g (symlink stays current on npm updates)
 mkdir -p ~/.agents/skills
-ln -sfn "$(npm root -g)/miniflux-cli/skills/miniflux-cli" ~/.agents/skills/miniflux-cli
-# Cursor project: mkdir -p .cursor/skills && ln -sfn "$(npm root -g)/miniflux-cli/skills/miniflux-cli" .cursor/skills/miniflux-cli
+ln -sfn "$(npm root -g)/@unclemicdo/miniflux-cli/skills/miniflux-cli" ~/.agents/skills/miniflux-cli
+# Cursor project: mkdir -p .cursor/skills && ln -sfn "$(npm root -g)/@unclemicdo/miniflux-cli/skills/miniflux-cli" .cursor/skills/miniflux-cli
 
 # from a source checkout
 mkdir -p ~/.agents/skills

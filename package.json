@@ -1,6 +1,6 @@
 {
-  "name": "miniflux-cli",
-  "version": "0.1.0",
+  "name": "@unclemicdo/miniflux-cli",
+  "version": "0.1.1",
   "description": "CLI for the Miniflux RSS reader: official /v1 API, JSON-first, ranked multilingual search for humans and agents",
   "license": "Apache-2.0",
   "repository": {
@@ -14,6 +14,9 @@
   "type": "module",
   "bin": {
     "miniflux-cli": "dist/bin.js"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "files": [
     "dist",

@@ -29,7 +29,7 @@ Miniflux 里已经有你的订阅。这个 CLI 让归档可查，而不用再搭
 API key（没有 key 时可用 HTTP Basic Auth）。
 
 ```sh
-npm install -g miniflux-cli
+npm install -g @unclemicdo/miniflux-cli
 export MINIFLUX_URL="https://miniflux.example.com"
 export MINIFLUX_API_KEY="<api-key>"
 
@@ -41,7 +41,7 @@ miniflux-cli --json entries list --status unread --limit 10 --fields id,title,ur
 从源码目录安装（npm 包只含 `dist`、`README.md`、`LICENSE`、`skills`）：
 
 ```sh
-npm ci && npm pack && npm install -g ./miniflux-cli-*.tgz
+npm ci && npm pack && npm install -g ./unclemicdo-miniflux-cli-*.tgz
 ```
 
 ## 给编程 Agent
@@ -52,8 +52,8 @@ npm ci && npm pack && npm install -g ./miniflux-cli-*.tgz
 ```sh
 # after npm install -g (symlink stays current on npm updates)
 mkdir -p ~/.agents/skills
-ln -sfn "$(npm root -g)/miniflux-cli/skills/miniflux-cli" ~/.agents/skills/miniflux-cli
-# Cursor project: mkdir -p .cursor/skills && ln -sfn "$(npm root -g)/miniflux-cli/skills/miniflux-cli" .cursor/skills/miniflux-cli
+ln -sfn "$(npm root -g)/@unclemicdo/miniflux-cli/skills/miniflux-cli" ~/.agents/skills/miniflux-cli
+# Cursor project: mkdir -p .cursor/skills && ln -sfn "$(npm root -g)/@unclemicdo/miniflux-cli/skills/miniflux-cli" .cursor/skills/miniflux-cli
 
 # from a source checkout
 mkdir -p ~/.agents/skills

@@ -95,7 +95,7 @@ test("--version prints the CLI version", async t => {
   const { env } = await setup(t);
   const run = await runCli(["--version"], env);
   assert.equal(run.code, 0);
-  assert.ok(run.stdout.includes("0.1.0"));
+  assert.ok(run.stdout.includes("0.1.1"));
 });
 
 test("repl is not available", async t => {
