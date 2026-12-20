@@ -1,11 +1,16 @@
 # miniflux-cli
 
-[English](README.md) · [Español](README.es.md) · **Français** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
+[English](./README.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md)
 
-Du JSON **classé par pertinence et économe en tokens**, pour les agents de
-coding (et pour les humains), sur une archive RSS [Miniflux](https://miniflux.app)
-auto-hébergée : API officielle `/v1`, un seul CLI, pas de serveur MCP, pas
-d’index local, pas d’état de session.
+[![CI](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml)
+[![Node.js LTS](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%20LTS-339933)](package.json)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
+
+**Donnez à vos agents un JSON classé et économe en tokens sur votre archive Miniflux.**
+
+CLI JSON-first pour [Miniflux](https://miniflux.app) auto-hébergé, API
+officielle `/v1` : un processus, pas de serveur MCP, pas d’index local, pas
+d’état de session.
 
 ## Pourquoi ce CLI
 

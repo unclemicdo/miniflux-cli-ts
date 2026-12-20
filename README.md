@@ -1,10 +1,16 @@
 # miniflux-cli
 
-**English** · [Español](README.es.md) · [Français](README.fr.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
+[English](./README.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md)
 
-Give coding agents (and humans) **ranked, token-lean JSON** over a self-hosted
-[Miniflux](https://miniflux.app) RSS archive — official `/v1` API, one CLI,
-no MCP server, no local search index, no session state.
+[![CI](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml)
+[![Node.js LTS](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%20LTS-339933)](package.json)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
+
+**Give coding agents ranked, token-lean JSON over your Miniflux archive.**
+
+A JSON-first CLI for self-hosted [Miniflux](https://miniflux.app) over the
+official `/v1` API: one process, no MCP server, no local search index, no
+session state.
 
 ## Why this
 

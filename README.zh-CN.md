@@ -1,10 +1,15 @@
 # miniflux-cli
 
-[English](README.md) · [Español](README.es.md) · [Français](README.fr.md) · **简体中文** · [繁體中文](README.zh-TW.md)
+[English](./README.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md)
 
-给编程 Agent（也给人类）一套面向自托管 [Miniflux](https://miniflux.app) RSS
-归档的 **按相关度排序、节省 token 的 JSON**：官方 `/v1` API，一条 CLI，不另起
-MCP 服务，不建本地检索库，也没有 session。
+[![CI](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml)
+[![Node.js LTS](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%20LTS-339933)](package.json)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
+
+**让编程 Agent 用按相关度排序、节省 token 的 JSON 查询你的 Miniflux 归档。**
+
+面向自托管 [Miniflux](https://miniflux.app) 的 JSON-first CLI，走官方 `/v1` API：
+一条进程，不另起 MCP，不建本地检索库，也没有 session。
 
 ## 为什么用这个
 

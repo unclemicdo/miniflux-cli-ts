@@ -1,10 +1,15 @@
 # miniflux-cli
 
-[English](README.md) · [Español](README.es.md) · [Français](README.fr.md) · [简体中文](README.zh-CN.md) · **繁體中文**
+[English](./README.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md)
 
-給程式設計 Agent（也給使用者）一套面向自架 [Miniflux](https://miniflux.app) RSS
-彙整的 **依相關度排序、節省 token 的 JSON**：官方 `/v1` API、一條 CLI，不必另開
-MCP 服務、不必建本機檢索庫，也沒有 session。
+[![CI](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml)
+[![Node.js LTS](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%20LTS-339933)](package.json)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
+
+**讓程式設計 Agent 用依相關度排序、節省 token 的 JSON 查詢你的 Miniflux 彙整。**
+
+面向自架 [Miniflux](https://miniflux.app) 的 JSON-first CLI，走官方 `/v1` API：
+一條行程，不必另開 MCP、不必建本機檢索庫，也沒有 session。
 
 ## 為什麼用這個
 
