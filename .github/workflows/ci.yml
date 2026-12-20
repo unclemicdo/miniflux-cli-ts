@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [22, 24, 26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Smoke test CLI help
+        run: node dist/bin.js --help
+
+      - name: Package and install smoke test
+        shell: bash
+        run: |
+          node - <<'EOF'
+          const { spawnSync } = require("node:child_process");
+          const fs = require("node:fs");
+          const os = require("node:os");
+          const path = require("node:path");
+
+          const isWin = process.platform === "win32";
+          const quoteArg = (a) => (isWin && /\s/.test(a) ? `"${a}"` : a);
+          const run = (cmd, args, opts = {}) => {
+            const r = spawnSync(quoteArg(cmd), args.map(quoteArg), {
+              encoding: "utf8",
+              shell: isWin,
+              ...opts,
+            });
+            if (r.error) throw r.error;
+            if (r.status !== 0) {
+              throw new Error(
+                `${cmd} ${args.join(" ")} failed (${r.status}):\n${r.stdout}\n${r.stderr}`,
+              );
+            }
+            return r.stdout;
+          };
+
+          const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "miniflux-cli-pack "));
+          try {
+            const packOut = run("npm", ["pack", "--pack-destination", tmp]).trim();
+            const tgz = path.join(tmp, packOut.split(/\r?\n/).pop().trim());
+            const prefix = path.join(tmp, "prefix");
+            run("npm", ["install", "--prefix", prefix, tgz]);
+
+            const binDir = path.join(prefix, "node_modules", ".bin");
+            const expectedBin = path.join(
+              binDir,
+              isWin ? "miniflux-cli.cmd" : "miniflux-cli",
+            );
+            if (!fs.existsSync(expectedBin)) {
+              throw new Error(`missing installed bin: ${expectedBin}`);
+            }
+
+            const env = {};
+            for (const [key, value] of Object.entries(process.env)) {
+              if (value === undefined) continue;
+              if (/^path$/i.test(key)) continue;
+              if (/^MINIFLUX_(URL|API_KEY|CONFIG|USERNAME|PASSWORD)$/i.test(key)) continue;
+              env[key] = value;
+            }
+            env.PATH = `${binDir}${path.delimiter}${process.env.PATH || process.env.Path || ""}`;
+
+            const help = run("miniflux-cli", ["--help"], { env });
+            if (!help.includes("miniflux-cli")) {
+              throw new Error("unexpected --help output");
+            }
+            const version = run("miniflux-cli", ["--version"], { env }).trim();
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (version !== pkg.version) {
+              throw new Error(`version mismatch: ${version} !== ${pkg.version}`);
+            }
+
+            const cfgDir = path.join(tmp, "Application Support", "miniflux-cli");
+            fs.mkdirSync(cfgDir, { recursive: true });
+            const cfgFile = path.join(cfgDir, "config.json");
+            run(
+              "miniflux-cli",
+              ["--json", "--url", "https://miniflux.example.com", "config", "save", cfgFile],
+              { env },
+            );
+            const cfg = JSON.parse(
+              run("miniflux-cli", ["--json", "--config", cfgFile, "config", "show"], { env }),
+            );
+            if (cfg.url !== "https://miniflux.example.com" || cfg.config_file !== cfgFile) {
+              throw new Error(`unexpected config show output: ${JSON.stringify(cfg)}`);
+            }
+            console.log(`Pack smoke OK on ${process.platform} (${version})`);
+          } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+          }
+          EOF

@@ -1,0 +1,53 @@
+{
+  "name": "miniflux-cli",
+  "version": "0.1.0",
+  "description": "CLI for the Miniflux RSS reader: official /v1 API, JSON-first, ranked multilingual search for humans and agents",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unclemicdo/miniflux-cli-ts.git"
+  },
+  "homepage": "https://github.com/unclemicdo/miniflux-cli-ts#readme",
+  "bugs": {
+    "url": "https://github.com/unclemicdo/miniflux-cli-ts/issues"
+  },
+  "type": "module",
+  "bin": {
+    "miniflux-cli": "dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test --test-concurrency=1 .test-dist/test/config.test.js .test-dist/test/core.test.js .test-dist/test/search.test.js .test-dist/test/cli.test.js",
+    "test:e2e": "npm run build && tsc -p tsconfig.test.json && node --test --test-concurrency=1 .test-dist/test/e2e.test.js .test-dist/test/search-e2e.test.js",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm test"
+  },
+  "dependencies": {
+    "commander": "^14.0.3",
+    "minisearch": "^7.2.0",
+    "node-html-markdown": "^2.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  },
+  "keywords": [
+    "miniflux",
+    "rss",
+    "atom",
+    "cli",
+    "feed-reader",
+    "json",
+    "agent",
+    "search"
+  ]
+}
