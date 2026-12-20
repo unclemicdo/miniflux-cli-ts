@@ -109,6 +109,28 @@ jobs:
             if (cfg.url !== "https://miniflux.example.com" || cfg.config_file !== cfgFile) {
               throw new Error(`unexpected config show output: ${JSON.stringify(cfg)}`);
             }
+
+            const listing = run("tar", ["-tzf", tgz]);
+            const packed = listing.trim().split(/\r?\n/).filter(Boolean);
+            const localeReadmes = packed.filter(
+              (name) => /^package\/README\./i.test(name) && name !== "package/README.md",
+            );
+            if (localeReadmes.length > 0) {
+              throw new Error(`locale README packed: ${localeReadmes.join(", ")}`);
+            }
+            for (const required of [
+              "package/README.md",
+              "package/CHANGELOG.md",
+              "package/LICENSE",
+              "package/skills/miniflux-cli/SKILL.md",
+            ]) {
+              if (!packed.includes(required)) {
+                throw new Error(`missing packed file: ${required}`);
+              }
+            }
+            if (packed.some((name) => name.startsWith("package/docs/") || name.startsWith("package/.gitea/"))) {
+              throw new Error(`internal path packed: ${packed.join("\\n")}`);
+            }
             console.log(`Pack smoke OK on ${process.platform} (${version})`);
           } finally {
             fs.rmSync(tmp, { recursive: true, force: true });

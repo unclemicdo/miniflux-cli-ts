@@ -75,6 +75,30 @@ test("redactSecrets replaces secret keys recursively, case-insensitively", () =>
   assert.deepEqual(list.slice(1), ["plain", 42, null]);
 });
 
+test("redactSecrets hides feed fetch credentials but keeps account usernames", () => {
+  const feed = redactSecrets({
+    id: 1,
+    title: "News",
+    feed_url: "https://example.com/feed.xml",
+    site_url: "https://example.com",
+    username: "feed-user",
+    password: "feed-pass",
+    cookie: "sid=1",
+    proxy_url: "socks5://proxy-user:proxy-pass@127.0.0.1:1080",
+  }) as Record<string, unknown>;
+  assert.equal(feed.username, REDACTED);
+  assert.equal(feed.password, REDACTED);
+  assert.equal(feed.cookie, REDACTED);
+  assert.equal(feed.title, "News");
+  assert.equal(typeof feed.proxy_url, "string");
+  assert.ok(String(feed.proxy_url).includes("REDACTED"));
+  assert.ok(!String(feed.proxy_url).includes("proxy-user"));
+  assert.ok(!String(feed.proxy_url).includes("proxy-pass"));
+
+  const user = redactSecrets({ id: 1, username: "admin", is_admin: true }) as Record<string, unknown>;
+  assert.equal(user.username, "admin");
+});
+
 test("redactSecrets does not mutate its input and passes scalars through", () => {
   const input = { token: "t" };
   redactSecrets(input);
@@ -383,7 +407,7 @@ test("healthcheck true only for 200 with text OK and no auth header", async t =>
     res.end("OK\n");
   });
   const client = makeClient(mock);
-  assert.equal(await client.healthcheck(), true);
+  assert.deepEqual(await client.healthcheck(), { ok: true, statusCode: 200, reason: "ok" });
   const req = mock.to("/healthcheck")[0];
   assert.ok(!("x-auth-token" in req.headers));
 });
@@ -393,18 +417,28 @@ test("healthcheck false on wrong text, wrong status, and connection failure", as
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("NOT OK");
   });
-  assert.equal(await makeClient(badText).healthcheck(), false);
+  assert.deepEqual(await makeClient(badText).healthcheck(), {
+    ok: false,
+    statusCode: 200,
+    reason: "unexpected healthcheck body",
+  });
 
   const badStatus = await makeMock(t, (req, res) => {
     res.writeHead(500, { "content-type": "text/plain" });
     res.end("OK");
   });
-  assert.equal(await makeClient(badStatus).healthcheck(), false);
+  assert.deepEqual(await makeClient(badStatus).healthcheck(), {
+    ok: false,
+    statusCode: 500,
+    reason: "HTTP 500",
+  });
 
   const dead = await makeMock(t);
   const deadUrl = dead.url;
   await dead.close();
-  assert.equal(await new MinifluxClient({ url: deadUrl, apiKey: API_KEY }).healthcheck(), false);
+  const deadResult = await new MinifluxClient({ url: deadUrl, apiKey: API_KEY }).healthcheck();
+  assert.equal(deadResult.ok, false);
+  assert.ok(deadResult.reason.length > 0);
 });
 
 test("redirects are refused without following them", async t => {

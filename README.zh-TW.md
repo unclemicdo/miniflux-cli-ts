@@ -3,6 +3,7 @@
 [English](./README.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md)
 
 [![CI](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/@unclemicdo/miniflux-cli.svg)](https://www.npmjs.com/package/@unclemicdo/miniflux-cli)
 [![Node.js LTS](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%20LTS-339933)](package.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
@@ -38,7 +39,7 @@ miniflux-cli --json entries search "query" --limit 10 --dedupe-by url
 miniflux-cli --json entries list --status unread --limit 10 --fields id,title,url
 ```
 
-從原始碼目錄安裝（npm 套件只含 `dist`、`README.md`、`LICENSE`、`skills`）：
+從原始碼目錄安裝（npm 套件只含 `dist`、`README.md`、`CHANGELOG.md`、`LICENSE`、`skills`）：
 
 ```sh
 npm ci && npm pack && npm install -g ./unclemicdo-miniflux-cli-*.tgz
@@ -111,7 +112,7 @@ Basic Auth 後援用 `--basic-username` + `--basic-password`/`--basic-password-f
 | macOS | `~/Library/Application Support/miniflux-cli/config.json` |
 | Windows | `%APPDATA%\miniflux-cli\config.json` |
 
-`config save <file> --url <url>` 只寫 `url`，權限 `0600`（系統支援時）。讀設定時仍接受舊欄位 `api_key`；沒有 `config set`。`config show` 回報生效的 URL、是否有 key、JSON 模式，以及已載入的設定路徑。
+`config save <file>` 只寫 `url`，權限 `0600`（系統支援時），會建立缺失的父目錄，URL 來自 `--url` 或 `MINIFLUX_URL`。讀設定時仍接受舊欄位 `api_key`；沒有 `config set`。`config show` 回報生效的 URL、是否有 key、JSON 模式，以及已載入的設定路徑。
 
 ## 命令
 
@@ -136,7 +137,7 @@ Basic Auth 後援用 `--basic-username` + `--basic-password`/`--basic-password-f
 - 成對引號片語（`"..."`）與本機依 token 邊界 / 片語排除（`--exclude`）
 - 可重複的 `-q` 多查詢 RRF 融合，以及 KWIC snippet
 - 可選 `--dedupe-by <url|title|hash>`、`--max-windows <1-10>`、`--recency-half-life <days>`
-- 明確的 `coverage` 中繼資料（`truncated`、`next`、`fallback_reason`、`stop_reason`）與零結果 `hints`
+- 明確的 `coverage` 中繼資料（`truncated`、`next`、`fallback_reason`、`stop_reason`）與零結果 `hints`。文字表格與 `--ndjson` 在視窗截斷時也會提示續窗
 
 ```sh
 miniflux-cli --json entries search "检索增强" --pool 200 --max-windows 3
@@ -149,18 +150,18 @@ miniflux-cli --json entries search '"MCP 协议"' --exclude ai --dedupe-by url
 
 ## 輸出、輸入與指令稿
 
-- **全域選項** 可以寫在命令前或後：`--json`、`--compact`、`--ndjson`、`--timeout <seconds>`（預設 30）、`--retry <n>`（僅 `GET` 在網路 / 逾時 / 408 / 429 / 5xx 時退避）、`--config <path>`、認證旗標與 `--version`。
+- **全域選項** 可以寫在命令前或後：`--json`、`--compact`、`--ndjson`、`--timeout <seconds>`（預設 30）、`--retry <n>`（預設 0；僅 `GET` 在網路 / 逾時 / 408 / 429 / 5xx 時退避）、`--config <path>`、認證旗標與 `--version`。
 - **條目格式**：`entries list` / `get` / `update` 預設把 HTML 轉成 Markdown，並把 `feed` 收成 `{id, title}`。用 `--raw`、`--no-markdown`、`--full-feed` 或 `--fields <csv>` 覆寫（在 `entries list` 上，`--fields` 與 `--with-total` 會隱含 `--json`；`--fields` 與 `--metadata-only` 互斥）。分頁用 `entries list --all --max-items <n>`（預設上限 1000）。
 - **檔案與 stdin（`-`）**：文字輸入（`--content-file`、`--ids-file`、`import`）依 UTF-8 原樣讀取；祕密輸入（`--api-key-file`、`--basic-password-file`、`--password-file`、`--cookie-file`）去掉一個結尾換行。每次呼叫 stdin 只能用一次，且不能和對應的列內選項一起用。檔案缺失或無法讀取會失敗，且不會把內容印出來。
-- **時間過濾**（`--after`、`--before`、`--published-after`、`--published-before`、`--changed-after`、`--changed-before`）接受非負 Unix 秒，或帶明確時區的 RFC3339。`entries create --published-at` 只接受 Unix 秒。
+- **時間過濾**（`--after`、`--before`、`--published-after`、`--published-before`、`--changed-after`、`--changed-before`）接受非負 Unix 秒，或帶明確時區的 RFC3339。`feeds import-entry --published-at` 只接受 Unix 秒。
 - **JSON 錯誤與結束代碼**：`--compact` 與 `--ndjson` 隱含 `--json`。JSON 錯誤走 **stdout**，形如 `{"error_message":"..."}`；非 JSON 錯誤走 stderr；提示一律走 stderr。結束代碼：`0` 成功，`1` API / 執行期錯誤，`2` 用法 / 驗證錯誤（送請求前就會驗證）。
 
 ## 安全
 
-- **祕密脫敏**：所有結構化輸出與錯誤訊息會遞迴遮罩（不分大小寫）`password`、`api_key`、`token`、`cookie`、`apprise_service_urls`、`webhook_url`，以及以 `_token` 結尾的鍵，替換為 `[REDACTED]`。從檔案或 stdin 讀入的祕密會登記到本次呼叫結束。API key 不會寫入設定檔。
+- **祕密脫敏**：所有結構化輸出與錯誤訊息會遞迴遮罩（不分大小寫）`password`、`api_key`、`token`、`cookie`、`apprise_service_urls`、`webhook_url`，以及以 `_token` 結尾的鍵，替換為 `[REDACTED]`。Feed 物件還會遮罩抓取用的 `username` 以及 `proxy_url` 裡的 userinfo；Miniflux 帳戶 `username` 保持可見。從檔案或 stdin 讀入的祕密會登記到本次呼叫結束。API key 不會寫入設定檔。
 - **傳輸**：拒絕 HTTP 重新導向，忽略代理環境變數（`HTTP_PROXY` 等）。
 - **寫入預設保守**：`entries get --fetch-content` 傳送 `update_content=false`（要落盤再加 `--update-content`）。`api-keys create --token-file <path>` 把 token 寫進新建的 `0600` 檔案且不列印（拒絕覆寫；失敗則刪除）。
-- **破壞性命令**：`feeds delete`、`categories delete`、`users delete`、`flush-history` 會要求確認。`--json` 模式沒有提示，因此必須帶 `--force`（否則結束 `2`）。
+- **破壞性命令**：`feeds delete`、`categories delete`、`users delete`、`api-keys delete`、`flush-history` 會要求確認。`--json` 模式沒有提示，因此必須帶 `--force`（否則結束 `2`）。
 - 優先用 `MINIFLUX_API_KEY` 或 `--api-key-file`（以及 `--password-file`、`--cookie-file`、`--content-file` 或 stdin `-`），不要把祕密寫在命令列旗標裡。
 
 ## Miniflux API 相容性

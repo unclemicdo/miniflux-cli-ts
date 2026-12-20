@@ -11,9 +11,35 @@ const SECRET_KEYS: Record<string, true> = {
   webhook_url: true,
 };
 
+const FEED_CREDENTIAL_OBJECT_KEYS: Record<string, true> = {
+  feed_url: true,
+  site_url: true,
+  crawler: true,
+  parsing_error_count: true,
+};
+
 function isSecretKey(key: string): boolean {
   const lower = key.toLowerCase();
   return SECRET_KEYS[lower] === true || lower.endsWith("_token");
+}
+
+function isFeedCredentialObject(record: Record<string, unknown>): boolean {
+  return Object.keys(record).some(
+    (key) => FEED_CREDENTIAL_OBJECT_KEYS[key.toLowerCase()] === true,
+  );
+}
+
+/** Strip userinfo from proxy URLs so `user:pass@host` never leaves the process. */
+export function redactProxyUrl(value: string): string {
+  try {
+    const parsed = new URL(value);
+    if (!parsed.username && !parsed.password) return value;
+    if (parsed.username) parsed.username = "REDACTED";
+    if (parsed.password) parsed.password = "REDACTED";
+    return parsed.toString();
+  } catch {
+    return value.replace(/\/\/([^/?#\s]+)@/u, "//REDACTED@");
+  }
 }
 
 /** Recursively redact secret-keyed values in dicts/arrays (case-insensitive). */
@@ -23,9 +49,17 @@ export function redactSecrets(data: unknown): unknown {
   }
   if (data !== null && typeof data === "object") {
     const source = data as Record<string, unknown>;
+    const feedCredentials = isFeedCredentialObject(source);
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(source)) {
-      result[key] = isSecretKey(key) ? REDACTED : redactSecrets(value);
+      const lower = key.toLowerCase();
+      if (isSecretKey(key) || (feedCredentials && lower === "username")) {
+        result[key] = REDACTED;
+      } else if (lower === "proxy_url" && typeof value === "string") {
+        result[key] = redactProxyUrl(value);
+      } else {
+        result[key] = redactSecrets(value);
+      }
     }
     return result;
   }

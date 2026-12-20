@@ -1,8 +1,8 @@
 /** Configuration resolution and persistence. */
 
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir as osHomedir } from "node:os";
-import { posix as pathPosix, win32 as pathWin32 } from "node:path";
+import { dirname as pathDirname, posix as pathPosix, win32 as pathWin32 } from "node:path";
 
 export interface ResolvedConfig {
   url: string;
@@ -123,10 +123,11 @@ export async function resolveConfig(
 
 /**
  * Write a URL-only config file (never the API key), 0600 permissions.
- * Parent directories are not created.
+ * Missing parent directories are created.
  */
 export async function saveConfig(file: string, url: string): Promise<void> {
-  await writeFile(file, `${JSON.stringify({ url }, null, 2)}\n`, {
+  await mkdir(pathDirname(file), { recursive: true });
+  await writeFile(file, `${JSON.stringify({ url: normalizeUrl(url) }, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });

@@ -10,6 +10,7 @@ import { test, type TestContext } from "node:test";
 import path from "node:path";
 
 import { defaultConfigPath } from "../src/config.js";
+import { VERSION } from "../src/version.js";
 import {
   API_KEY,
   cliEnv,
@@ -81,6 +82,8 @@ test("--help exits 0 and lists the main commands", async t => {
   ]) {
     assert.ok(run.stdout.includes(command), `help should mention ${command}`);
   }
+  assert.ok(run.stdout.includes("default 30"));
+  assert.ok(run.stdout.includes("default 0"));
 });
 
 test("no arguments prints help and exits 0", async t => {
@@ -95,7 +98,7 @@ test("--version prints the CLI version", async t => {
   const { env } = await setup(t);
   const run = await runCli(["--version"], env);
   assert.equal(run.code, 0);
-  assert.ok(run.stdout.includes("0.1.1"));
+  assert.ok(run.stdout.includes(VERSION));
 });
 
 test("repl is not available", async t => {
@@ -163,8 +166,23 @@ test("health: unhealthy exits 1 without an extra error line", async t => {
   const asJson = await runCli(["--json", "health"], env);
   const parsed = jsonOut(asJson) as Record<string, unknown>;
   assert.equal(parsed.status, "unhealthy");
+  assert.equal(parsed.reason, "unexpected healthcheck body");
   assert.equal(asJson.code, 1);
   assert.equal(asJson.stderr, "");
+});
+
+test("health: HTTP failures include a reason", async t => {
+  const { env } = await setup(t, (req, res) => {
+    if (req.path === "/healthcheck") {
+      res.writeHead(503, { "content-type": "text/plain" });
+      res.end("no");
+    }
+  });
+  const asJson = await runCli(["--json", "health"], env);
+  assert.equal(asJson.code, 1);
+  const parsed = jsonOut(asJson) as Record<string, unknown>;
+  assert.equal(parsed.status, "unhealthy");
+  assert.equal(parsed.reason, "HTTP 503");
 });
 
 // ---------------------------------------------------------------- JSON lists
@@ -181,6 +199,9 @@ test("feeds list --json emits raw untruncated fields and redacts secrets", async
             site_url: "http://s",
             checked_at: "2026-01-02T03:04:05.000Z",
             parsing_error_count: 0,
+            feed_url: "https://example.com/feed.xml",
+            username: "feed-user",
+            proxy_url: "http://proxy-user:proxy-pass@127.0.0.1:8080",
             token: "tok-secret-value",
             gotify_token: "gotify-secret-value",
             webhook_url: "https://hooks.example/secret-value",
@@ -197,6 +218,12 @@ test("feeds list --json emits raw untruncated fields and redacts secrets", async
   assert.equal(feeds[0].token, "[REDACTED]");
   assert.equal(feeds[0].gotify_token, "[REDACTED]");
   assert.equal(feeds[0].webhook_url, "[REDACTED]");
+  assert.equal(feeds[0].username, "[REDACTED]");
+  assert.equal(typeof feeds[0].proxy_url, "string");
+  assert.ok(String(feeds[0].proxy_url).includes("REDACTED"));
+  assert.ok(!run.stdout.includes("feed-user"));
+  assert.ok(!run.stdout.includes("proxy-user"));
+  assert.ok(!run.stdout.includes("proxy-pass"));
   assert.ok(!run.stdout.includes("tok-secret-value"));
   assert.ok(!run.stdout.includes("gotify-secret-value"));
   assert.ok(!run.stdout.includes("hooks.example/secret-value"));
@@ -430,6 +457,8 @@ test("JSON deletions require --force and otherwise make no request", async t => 
   expectJsonError(cats, 2, "Deletion requires --force after confirming the target");
   const users = await runCli(["users", "delete", "1", "--json"], env);
   expectJsonError(users, 2, "Deletion requires --force after confirming the target");
+  const keys = await runCli(["api-keys", "delete", "4", "--json"], env);
+  expectJsonError(keys, 2, "Deletion requires --force after confirming the target");
   const flush = await runCli(["flush-history", "--json"], env);
   expectJsonError(flush, 2, "Flushing history requires --force after confirming the scope");
   assert.equal(mock.requests.length, 0);
@@ -445,12 +474,15 @@ test("JSON deletions with --force execute", async t => {
   const users = await runCli(["users", "delete", "3", "--json", "--force"], env);
   assert.equal(users.code, 0);
   assert.deepEqual(jsonOut(users), { status: "success" });
+  const keys = await runCli(["api-keys", "delete", "4", "--json", "--force"], env);
+  assert.equal(keys.code, 0);
   const flush = await runCli(["flush-history", "--json", "--force"], env);
   assert.equal(flush.code, 0);
   assert.deepEqual(jsonOut(flush), {});
   assert.deepEqual(mock.to("/v1/feeds/1")[0].method, "DELETE");
   assert.deepEqual(mock.to("/v1/categories/2")[0].method, "DELETE");
   assert.deepEqual(mock.to("/v1/users/3")[0].method, "DELETE");
+  assert.deepEqual(mock.to("/v1/api-keys/4")[0].method, "DELETE");
   assert.deepEqual(mock.to("/v1/flush-history")[0].method, "PUT");
 });
 
@@ -479,9 +511,15 @@ test("non-JSON deletions prompt: abort makes no request, yes executes", async t 
   const catAbort = await runCli(["categories", "delete", "2"], env, { input: "n\n" });
   assert.equal(catAbort.code, 1);
 
+  const keyAbort = await runCli(["api-keys", "delete", "4"], env, { input: "n\n" });
+  assert.equal(keyAbort.code, 1);
+  const keyConfirm = await runCli(["api-keys", "delete", "4"], env, { input: "y\n" });
+  assert.equal(keyConfirm.code, 0);
+
   assert.deepEqual(mock.to("/v1/feeds/1")[0].method, "DELETE");
   assert.deepEqual(mock.to("/v1/users/1")[0].method, "DELETE");
   assert.deepEqual(mock.to("/v1/categories/2").length, 0);
+  assert.deepEqual(mock.to("/v1/api-keys/4")[0].method, "DELETE");
   assert.deepEqual(mock.to("/v1/flush-history")[0].method, "PUT");
 });
 
@@ -567,8 +605,29 @@ test("config save writes url-only 0600 file and rejects --api-key", async t => {
     assert.equal(st.mode & 0o777, 0o600);
   }
 
-  const missingUrl = await runCli(["config", "save", path.join(dirs.xdg, "n2.json")], env);
-  assert.equal(missingUrl.code, 2);
+  const missingUrl = await runCli(
+    ["config", "save", path.join(dirs.xdg, "n2.json"), "--json"],
+    { ...env, MINIFLUX_URL: undefined },
+  );
+  expectJsonError(missingUrl, 2, "config save requires --url or MINIFLUX_URL");
+
+  const fromEnv = path.join(dirs.xdg, "from-env", "config.json");
+  const savedEnv = await runCli(["config", "save", fromEnv, "--json"], {
+    ...env,
+    MINIFLUX_URL: "https://miniflux.example.com/",
+  });
+  assert.equal(savedEnv.code, 0, savedEnv.stderr);
+  assert.deepEqual(JSON.parse(await readFile(fromEnv, "utf8")), {
+    url: "https://miniflux.example.com",
+  });
+
+  const nested = path.join(dirs.xdg, "nested", "dir", "config.json");
+  const savedNested = await runCli(
+    ["config", "save", nested, "--url", "http://nested-url", "--json"],
+    env,
+  );
+  assert.equal(savedNested.code, 0, savedNested.stderr);
+  assert.deepEqual(JSON.parse(await readFile(nested, "utf8")), { url: "http://nested-url" });
 
   const plain = await runCli(["config", "save", file, "--url", "http://plain"], env);
   assert.equal(plain.code, 0);
@@ -1059,7 +1118,7 @@ test("api-keys create redacts the token; list returns raw objects; delete hits e
     { id: 2, description: "d".repeat(45), created_at: "2025-12-31T10:00:00Z" },
   ]);
 
-  const deleted = await runCli(["api-keys", "delete", "3"], env);
+  const deleted = await runCli(["api-keys", "delete", "3", "--force"], env);
   assert.equal(deleted.code, 0);
   assert.ok(deleted.stdout.includes("✓ Deleted API key 3"));
   assert.equal(mock.to("/v1/api-keys/3")[0].method, "DELETE");
@@ -3802,4 +3861,36 @@ test("entries search output forms: compact, ndjson, fields, content/raw, table a
   assert.ok(table.stdout.includes("Search results (2 shown / 2 scanned, strategy:"));
   assert.ok(table.stdout.includes("ID"));
   assert.ok(table.stdout.includes("Snippet"));
+});
+
+test("entries search text and ndjson surface truncated continuation", async t => {
+  const entries = [
+    searchEntry(2, "alpha new", "<p>alpha</p>", { published_at: "2026-12-10T00:00:00Z" }),
+    searchEntry(1, "alpha old", "<p>alpha</p>", { published_at: "2026-12-09T00:00:00Z" }),
+  ];
+  const { env } = await setup(t, (req, res) => {
+    if (req.path !== "/v1/entries") return;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ total: 5, entries }));
+  });
+  const hint = "continue with --published-before";
+
+  const table = await runCli(["entries", "search", "alpha", "--pool", "2"], env);
+  assert.equal(table.code, 0, table.stderr);
+  assert.ok(table.stdout.includes("Search results (2 shown / 2 scanned, strategy:"));
+  assert.ok(table.stdout.includes(hint));
+  assert.ok(table.stdout.includes(String(Math.floor(Date.parse("2026-12-09T00:00:00Z") / 1000))));
+
+  const ndjson = await runCli(
+    ["entries", "search", "alpha", "--pool", "2", "--ndjson"],
+    env,
+  );
+  assert.equal(ndjson.code, 0, ndjson.stderr);
+  const lines = ndjson.stdout.trim().split("\n");
+  assert.equal(lines.length, 2);
+  for (const line of lines) {
+    assert.equal(typeof JSON.parse(line).id, "number");
+  }
+  assert.ok(ndjson.stderr.includes(hint));
+  assert.ok(!ndjson.stdout.includes("truncated"));
 });

@@ -347,6 +347,16 @@ function trunc(value: unknown, max: number): string {
   return chars.length > max ? chars.slice(0, max).join("") : String(value);
 }
 
+function truncatedSearchHint(coverage: {
+  next?: { published_before: number };
+}): string {
+  const publishedBefore = coverage.next?.published_before;
+  if (typeof publishedBefore === "number") {
+    return `Candidate window truncated; continue with --published-before ${publishedBefore} or --max-windows.`;
+  }
+  return "Candidate window truncated; raise --pool or pass --max-windows.";
+}
+
 function asArray(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? (value as Record<string, unknown>[]) : [];
 }
@@ -942,8 +952,8 @@ export async function runCli(argv: string[]): Promise<number> {
       "--basic-password-file <path>",
       "Read HTTP Basic Auth password from a file, or '-' for stdin.",
     )
-    .option("--timeout <seconds>", "Request timeout in seconds.", intParser(1))
-    .option("--retry <n>", "Retry transient failures for GET requests up to N times.", intParser(0, 10))
+    .option("--timeout <seconds>", "Request timeout in seconds (default 30).", intParser(1))
+    .option("--retry <n>", "Retry transient GET failures up to N times (default 0).", intParser(0, 10))
     .option("--config <path>", "Config file path.");
 
   program.configureOutput({ writeErr: () => "" });
@@ -979,13 +989,13 @@ export async function runCli(argv: string[]): Promise<number> {
     .description("Check Miniflux server health.")
     .action(async () => {
       const client = await getClient(false);
-      const ok = await client.healthcheck();
-      if (ok) {
+      const health = await client.healthcheck();
+      if (health.ok) {
         emit({ status: "healthy", url: client.config.url }, { json: jsonOut(), message: "✓ Miniflux is healthy" });
       } else {
         emit(
-          { status: "unhealthy", url: client.config.url },
-          { json: jsonOut(), message: "✗ Miniflux is not responding" },
+          { status: "unhealthy", url: client.config.url, reason: health.reason },
+          { json: jsonOut(), message: `✗ Miniflux is not responding: ${health.reason}` },
         );
         throw new ExitError(1);
       }
@@ -1938,6 +1948,9 @@ export async function runCli(argv: string[]): Promise<number> {
       };
 
       if (ndjson) {
+        if (coverage.truncated) {
+          process.stderr.write(`${truncatedSearchHint(coverage)}\n`);
+        }
         emit(results, { json: true });
         return;
       }
@@ -1970,6 +1983,9 @@ export async function runCli(argv: string[]): Promise<number> {
         `Search results (${results.length} shown / ${coverage.scanned_entries} scanned, strategy: ${strategy})`,
         { json },
       );
+      if (coverage.truncated) {
+        process.stdout.write(`${truncatedSearchHint(coverage)}\n`);
+      }
     },
   );
 
@@ -2607,7 +2623,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
   configCmd
     .command("save")
-    .description("Save configuration to file.")
+    .description("Save URL to a config file (--url or MINIFLUX_URL; creates parent directories).")
     .argument("<file>", "Config file path.")
     .action(async (file: string) => {
       const rootOpts = program.opts() as RootOpts;
@@ -2616,10 +2632,11 @@ export async function runCli(argv: string[]): Promise<number> {
           "Use MINIFLUX_API_KEY or --api-key-file from a credential provider; config save no longer stores keys",
         );
       }
-      if (!rootOpts.url) {
-        throw new UsageError("required option '--url <url>' not specified");
+      const url = rootOpts.url || process.env.MINIFLUX_URL;
+      if (!url || url.trim() === "") {
+        throw new UsageError("config save requires --url or MINIFLUX_URL");
       }
-      await saveConfig(file, rootOpts.url);
+      await saveConfig(file, url);
       emit({ path: file }, { json: jsonOut(), message: `✓ Configuration saved to ${file}` });
     });
 
@@ -2739,7 +2756,12 @@ export async function runCli(argv: string[]): Promise<number> {
     .command("delete")
     .description("Delete an API key.")
     .argument("<key_id>", "API key ID.", idParser)
-    .action(async (keyId: number) => {
+    .option("--force", "Force delete without confirmation.")
+    .action(async (keyId: number, opts: { force?: boolean }) => {
+      if (!opts.force && jsonOut()) {
+        throw new UsageError("Deletion requires --force after confirming the target");
+      }
+      if (!opts.force) await confirmOrAbort(`Delete API key ${keyId}?`);
       const client = await getClient();
       const result = await client.deleteApiKey(keyId);
       emit(result, { json: jsonOut(), message: `✓ Deleted API key ${keyId}` });

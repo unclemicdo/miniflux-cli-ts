@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .test-dist/
+.locale-readmes/
 coverage/
 *.tgz
 *.log

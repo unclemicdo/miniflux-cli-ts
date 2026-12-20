@@ -3,6 +3,7 @@
 [English](./README.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md)
 
 [![CI](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/@unclemicdo/miniflux-cli.svg)](https://www.npmjs.com/package/@unclemicdo/miniflux-cli)
 [![Node.js LTS](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%20LTS-339933)](package.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
@@ -41,7 +42,7 @@ miniflux-cli --json entries list --status unread --limit 10 --fields id,title,ur
 ```
 
 Desde un checkout del código (el tarball de npm solo incluye `dist`,
-`README.md`, `LICENSE` y `skills`):
+`README.md`, `CHANGELOG.md`, `LICENSE` y `skills`):
 
 ```sh
 npm ci && npm pack && npm install -g ./unclemicdo-miniflux-cli-*.tgz
@@ -115,10 +116,11 @@ El fallback de Basic Auth usa `--basic-username` + `--basic-password`/`--basic-p
 | macOS | `~/Library/Application Support/miniflux-cli/config.json` |
 | Windows | `%APPDATA%\miniflux-cli\config.json` |
 
-`config save <file> --url <url>` escribe solo `url` con modo `0600` (donde el
-sistema lo permite). Al leer se acepta un campo legado `api_key`; `config set`
-no existe. `config show` informa la URL efectiva, si hay clave, el modo JSON
-y la ruta de config cargada.
+`config save <file>` escribe solo `url` con modo `0600` (donde el sistema lo
+permite), crea directorios padre que falten y toma la URL de `--url` o
+`MINIFLUX_URL`. Al leer se acepta un campo legado `api_key`; `config set` no
+existe. `config show` informa la URL efectiva, si hay clave, el modo JSON y
+la ruta de config cargada.
 
 ## Comandos
 
@@ -144,7 +146,7 @@ de candidatos de la API `/v1/entries` en vivo:
 - Frases entre comillas (`"..."`) y exclusiones locales por frontera de token o frase (`--exclude`)
 - Fusión RRF con `-q` repetible y snippets KWIC
 - Opcional: `--dedupe-by <url|title|hash>`, `--max-windows <1-10>` y `--recency-half-life <days>`
-- Metadatos explícitos de `coverage` (`truncated`, `next`, `fallback_reason`, `stop_reason`) y `hints` si no hay resultados
+- Metadatos explícitos de `coverage` (`truncated`, `next`, `fallback_reason`, `stop_reason`) y `hints` si no hay resultados. Las tablas de texto y `--ndjson` también avisan si la ventana está truncada
 
 ```sh
 miniflux-cli --json entries search "检索增强" --pool 200 --max-windows 3
@@ -159,9 +161,9 @@ y deduplicación están en
 ## Salida, entradas y scripting
 
 - **Opciones globales** valen antes o después del comando: `--json`, `--compact`,
-  `--ndjson`, `--timeout <seconds>` (30 por defecto), `--retry <n>` (backoff
-  solo en `GET` ante red/timeout/408/429/5xx), `--config <path>`, flags de
-  autenticación y `--version`.
+  `--ndjson`, `--timeout <seconds>` (30 por defecto), `--retry <n>` (0 por
+  defecto; backoff solo en `GET` ante red/timeout/408/429/5xx), `--config <path>`,
+  flags de autenticación y `--version`.
 - **Formato de entradas**: `entries list`/`get`/`update` convierten HTML a
   Markdown y reducen `feed` a `{id, title}` por defecto. Se anula con `--raw`,
   `--no-markdown`, `--full-feed` o `--fields <csv>` (en `entries list`,
@@ -177,7 +179,7 @@ y deduplicación están en
 - **Filtros de tiempo** (`--after`, `--before`, `--published-after`,
   `--published-before`, `--changed-after`, `--changed-before`) aceptan
   segundos Unix no negativos o timestamps RFC3339 con zona horaria explícita.
-  `entries create --published-at` solo acepta segundos Unix.
+  `feeds import-entry --published-at` solo acepta segundos Unix.
 - **Errores JSON y códigos de salida**: `--compact` y `--ndjson` implican
   `--json`. Los errores JSON van a **stdout** como `{"error_message":"..."}`;
   los demás, a stderr; los prompts siempre a stderr. Códigos: `0` ok, `1`
@@ -189,9 +191,11 @@ y deduplicación están en
 - **Redacción de secretos**: toda salida estructurada y todo mensaje de error
   ocultan de forma recursiva (sin distinguir mayúsculas) `password`,
   `api_key`, `token`, `cookie`, `apprise_service_urls`, `webhook_url` y las
-  claves que terminan en `_token`, como `[REDACTED]`. Los secretos leídos de
-  archivo o stdin quedan registrados para el resto de la invocación. Las
-  claves API nunca se escriben en archivos de config.
+  claves que terminan en `_token`, como `[REDACTED]`. En objetos de feed
+  también se ocultan el `username` de fetch y el userinfo de `proxy_url`; el
+  `username` de cuenta Miniflux sigue visible. Los secretos leídos de archivo
+  o stdin quedan registrados para el resto de la invocación. Las claves API
+  nunca se escriben en archivos de config.
 - **Transporte**: se rechazan las redirecciones HTTP y se ignoran las
   variables de proxy (`HTTP_PROXY`, etc.).
 - **Escrituras conservadoras**: `entries get --fetch-content` envía
@@ -199,8 +203,9 @@ y deduplicación están en
   `api-keys create --token-file <path>` escribe el token en un archivo nuevo
   `0600` sin imprimirlo (no sobrescribe; lo borra si falla).
 - **Comandos destructivos**: `feeds delete`, `categories delete`,
-  `users delete` y `flush-history` piden confirmación. En modo `--json` no
-  hay prompt, así que hace falta `--force` (salida `2` si falta).
+  `users delete`, `api-keys delete` y `flush-history` piden confirmación. En
+  modo `--json` no hay prompt, así que hace falta `--force` (salida `2` si
+  falta).
 - Prefiere `MINIFLUX_API_KEY` o `--api-key-file` (y `--password-file`,
   `--cookie-file`, `--content-file` o stdin `-`) a flags con el secreto en
   la línea de comandos.

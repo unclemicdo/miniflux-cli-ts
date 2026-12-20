@@ -3,6 +3,7 @@
 [English](./README.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md)
 
 [![CI](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/@unclemicdo/miniflux-cli.svg)](https://www.npmjs.com/package/@unclemicdo/miniflux-cli)
 [![Node.js LTS](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%20LTS-339933)](package.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
@@ -41,7 +42,7 @@ miniflux-cli --json entries list --status unread --limit 10 --fields id,title,ur
 ```
 
 Depuis un checkout des sources (le tarball npm ne contient que `dist`,
-`README.md`, `LICENSE` et `skills`) :
+`README.md`, `CHANGELOG.md`, `LICENSE` et `skills`) :
 
 ```sh
 npm ci && npm pack && npm install -g ./unclemicdo-miniflux-cli-*.tgz
@@ -116,8 +117,9 @@ jamais enregistrés.
 | macOS | `~/Library/Application Support/miniflux-cli/config.json` |
 | Windows | `%APPDATA%\miniflux-cli\config.json` |
 
-`config save <file> --url <url>` n’écrit que `url`, mode `0600` (là où le
-système le permet). Un champ hérité `api_key` est encore accepté à la lecture ;
+`config save <file>` n’écrit que `url`, mode `0600` (là où le système le
+permet), crée les répertoires parents manquants et prend l’URL depuis `--url`
+ou `MINIFLUX_URL`. Un champ hérité `api_key` est encore accepté à la lecture ;
 `config set` n’existe pas. `config show` indique l’URL effective, la présence
 d’une clé, le mode JSON et le fichier de config chargé.
 
@@ -145,7 +147,7 @@ de candidats issue de l’API live `/v1/entries` :
 - Phrases entre guillemets (`"..."`) et exclusions locales par frontière de token ou de phrase (`--exclude`)
 - Fusion RRF avec `-q` répétable et extraits KWIC
 - Optionnel : `--dedupe-by <url|title|hash>`, `--max-windows <1-10>` et `--recency-half-life <days>`
-- Métadonnées `coverage` explicites (`truncated`, `next`, `fallback_reason`, `stop_reason`) et `hints` en l’absence de résultats
+- Métadonnées `coverage` explicites (`truncated`, `next`, `fallback_reason`, `stop_reason`) et `hints` en l’absence de résultats. Les tableaux texte et `--ndjson` signalent aussi une fenêtre tronquée
 
 ```sh
 miniflux-cli --json entries search "检索增强" --pool 200 --max-windows 3
@@ -161,7 +163,7 @@ dédoublonnage sont dans
 
 - **Options globales** valables avant ou après la commande : `--json`,
   `--compact`, `--ndjson`, `--timeout <seconds>` (30 par défaut), `--retry <n>`
-  (backoff `GET` uniquement, réseau / timeout / 408 / 429 / 5xx),
+  (0 par défaut ; backoff `GET` uniquement, réseau / timeout / 408 / 429 / 5xx),
   `--config <path>`, flags d’auth et `--version`.
 - **Format des articles** : `entries list`/`get`/`update` convertissent le HTML
   en Markdown et réduisent `feed` à `{id, title}` par défaut. Surcharge avec
@@ -178,7 +180,7 @@ dédoublonnage sont dans
 - **Filtres temporels** (`--after`, `--before`, `--published-after`,
   `--published-before`, `--changed-after`, `--changed-before`) acceptent des
   secondes Unix non négatives ou des timestamps RFC3339 avec fuseau explicite.
-  `entries create --published-at` n’accepte que des secondes Unix.
+  `feeds import-entry --published-at` n’accepte que des secondes Unix.
 - **Erreurs JSON et codes de sortie** : `--compact` et `--ndjson` impliquent
   `--json`. Les erreurs JSON vont sur **stdout** sous
   `{"error_message":"..."}` ; les autres sur stderr ; les invites toujours
@@ -190,9 +192,11 @@ dédoublonnage sont dans
 - **Masquage des secrets** : toute sortie structurée et tout message d’erreur
   masquent récursivement (insensible à la casse) `password`, `api_key`,
   `token`, `cookie`, `apprise_service_urls`, `webhook_url` et les clés qui
-  finissent par `_token`, en `[REDACTED]`. Les secrets lus depuis un fichier
-  ou stdin restent enregistrés pour le reste de l’invocation. Les clés API
-  ne sont jamais écrites dans les fichiers de config.
+  finissent par `_token`, en `[REDACTED]`. Les objets feed masquent aussi le
+  `username` de fetch et le userinfo de `proxy_url` ; le `username` de compte
+  Miniflux reste visible. Les secrets lus depuis un fichier ou stdin restent
+  enregistrés pour le reste de l’invocation. Les clés API ne sont jamais
+  écrites dans les fichiers de config.
 - **Transport** : les redirections HTTP sont refusées et les variables de
   proxy (`HTTP_PROXY`, etc.) ignorées.
 - **Écritures prudentes** : `entries get --fetch-content` envoie
@@ -200,8 +204,9 @@ dédoublonnage sont dans
   `api-keys create --token-file <path>` écrit le token dans un nouveau fichier
   `0600` sans l’afficher (refuse d’écraser ; le supprime en cas d’échec).
 - **Commandes destructrices** : `feeds delete`, `categories delete`,
-  `users delete` et `flush-history` demandent confirmation. En mode `--json`
-  il n’y a pas d’invite, donc `--force` est obligatoire (sortie `2` sinon).
+  `users delete`, `api-keys delete` et `flush-history` demandent confirmation.
+  En mode `--json` il n’y a pas d’invite, donc `--force` est obligatoire
+  (sortie `2` sinon).
 - Préférez `MINIFLUX_API_KEY` ou `--api-key-file` (ainsi que
   `--password-file`, `--cookie-file`, `--content-file` ou stdin `-`) aux
   flags qui exposent le secret sur la ligne de commande.

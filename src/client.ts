@@ -18,6 +18,12 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 const DEFAULT_TIMEOUT_MS = 30_000;
 const HEALTH_TIMEOUT_MS = 5_000;
 
+export interface HealthcheckResult {
+  ok: boolean;
+  statusCode?: number;
+  reason: string;
+}
+
 interface RequestOptions {
   method: string;
   endpoint: string;
@@ -229,7 +235,7 @@ export class MinifluxClient {
 
   // ========== Health & Version ==========
 
-  async healthcheck(): Promise<boolean> {
+  async healthcheck(): Promise<HealthcheckResult> {
     try {
       const res = await this.fetchImpl(`${this.baseUrl}/healthcheck`, {
         method: "GET",
@@ -237,11 +243,41 @@ export class MinifluxClient {
         redirect: "manual",
         signal: AbortSignal.timeout(this.config.timeoutMs ?? HEALTH_TIMEOUT_MS),
       });
-      if (res.status !== 200) return false;
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          ok: false,
+          statusCode: res.status,
+          reason: "HTTP redirect refused",
+        };
+      }
       const text = await res.text();
-      return text.trim() === "OK";
-    } catch {
-      return false;
+      if (res.status !== 200) {
+        return {
+          ok: false,
+          statusCode: res.status,
+          reason: `HTTP ${res.status}`,
+        };
+      }
+      if (text.trim() !== "OK") {
+        return {
+          ok: false,
+          statusCode: 200,
+          reason: "unexpected healthcheck body",
+        };
+      }
+      return { ok: true, statusCode: 200, reason: "ok" };
+    } catch (e) {
+      if (
+        e instanceof Error &&
+        (e.name === "TimeoutError" || e.name === "AbortError")
+      ) {
+        const timeoutMs = this.config.timeoutMs ?? HEALTH_TIMEOUT_MS;
+        return {
+          ok: false,
+          reason: `timed out after ${timeoutMs / 1000} seconds`,
+        };
+      }
+      return { ok: false, reason: this.redact(describeNetworkError(e)) };
     }
   }
 

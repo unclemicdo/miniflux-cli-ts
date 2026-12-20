@@ -1,6 +1,6 @@
 {
   "name": "@unclemicdo/miniflux-cli",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "CLI for the Miniflux RSS reader: official /v1 API, JSON-first, ranked multilingual search for humans and agents",
   "license": "Apache-2.0",
   "repository": {
@@ -21,6 +21,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "skills"
   ],
@@ -29,9 +30,10 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && tsc -p tsconfig.test.json && node --test --test-concurrency=1 .test-dist/test/config.test.js .test-dist/test/core.test.js .test-dist/test/search.test.js .test-dist/test/cli.test.js",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test --test-concurrency=1 .test-dist/test/config.test.js .test-dist/test/core.test.js .test-dist/test/search.test.js .test-dist/test/cli.test.js .test-dist/test/pack.test.js",
     "test:e2e": "npm run build && tsc -p tsconfig.test.json && node --test --test-concurrency=1 .test-dist/test/e2e.test.js .test-dist/test/search-e2e.test.js",
-    "prepack": "npm run build",
+    "prepack": "npm run build && node scripts/locale-readmes.mjs hide",
+    "postpack": "node scripts/locale-readmes.mjs restore",
     "prepublishOnly": "npm test"
   },
   "dependencies": {

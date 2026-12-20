@@ -80,7 +80,8 @@ miniflux-cli export -o subscriptions.opml
 
 Query and summarize without marking read, starring, refreshing feeds, or
 deleting unless the user authorized that write. Destructive commands in
-JSON mode require `--force`.
+JSON mode (`feeds delete`, `categories delete`, `users delete`,
+`api-keys delete`, `flush-history`) require `--force`.
 
 For the full `entries search` envelope schema, enum codes, and matching/dedupe
 edge cases, read [`references/search.md`](references/search.md) before

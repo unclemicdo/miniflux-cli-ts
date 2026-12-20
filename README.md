@@ -3,6 +3,7 @@
 [English](./README.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md)
 
 [![CI](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/unclemicdo/miniflux-cli-ts/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/@unclemicdo/miniflux-cli.svg)](https://www.npmjs.com/package/@unclemicdo/miniflux-cli)
 [![Node.js LTS](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%20LTS-339933)](package.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
@@ -41,7 +42,7 @@ miniflux-cli --json entries list --status unread --limit 10 --fields id,title,ur
 ```
 
 From a source checkout (the npm tarball ships only `dist`, `README.md`,
-`LICENSE`, and `skills`):
+`CHANGELOG.md`, `LICENSE`, and `skills`):
 
 ```sh
 npm ci && npm pack && npm install -g ./unclemicdo-miniflux-cli-*.tgz
@@ -114,10 +115,11 @@ Basic Auth fallback uses `--basic-username` + `--basic-password`/`--basic-passwo
 | macOS | `~/Library/Application Support/miniflux-cli/config.json` |
 | Windows | `%APPDATA%\miniflux-cli\config.json` |
 
-`config save <file> --url <url>` writes only `url` with mode `0600` (where
-supported). A legacy `api_key` field is still accepted when reading; `config set`
-is not supported. `config show` reports effective URL, key presence, JSON mode,
-and loaded config path.
+`config save <file>` writes only `url` with mode `0600` (where supported),
+creates missing parent directories, and takes the URL from `--url` or
+`MINIFLUX_URL`. A legacy `api_key` field is still accepted when reading;
+`config set` is not supported. `config show` reports effective URL, key
+presence, JSON mode, and loaded config path.
 
 ## Commands
 
@@ -143,7 +145,7 @@ window from the live `/v1/entries` API:
 - Paired quoted phrases (`"..."`) and local token-boundary/phrase exclusions (`--exclude`)
 - Repeatable `-q` multi-query RRF fusion and KWIC snippets
 - Optional `--dedupe-by <url|title|hash>`, `--max-windows <1-10>`, and `--recency-half-life <days>`
-- Explicit `coverage` metadata (`truncated`, `next`, `fallback_reason`, `stop_reason`) and zero-result `hints`
+- Explicit `coverage` metadata (`truncated`, `next`, `fallback_reason`, `stop_reason`) and zero-result `hints`. Text tables and `--ndjson` also warn when the window is truncated
 
 ```sh
 miniflux-cli --json entries search "检索增强" --pool 200 --max-windows 3
@@ -157,9 +159,9 @@ for the complete envelope schema, enum codes, and matching/dedupe rules.
 ## Output, inputs, and scripting
 
 - **Global options** work before or after the command: `--json`, `--compact`,
-  `--ndjson`, `--timeout <seconds>` (default 30), `--retry <n>` (`GET`-only
-  backoff on network/timeout/408/429/5xx), `--config <path>`, auth flags, and
-  `--version`.
+  `--ndjson`, `--timeout <seconds>` (default 30), `--retry <n>` (default 0;
+  `GET`-only backoff on network/timeout/408/429/5xx), `--config <path>`, auth
+  flags, and `--version`.
 - **Entry formatting**: `entries list`/`get`/`update` convert HTML to Markdown
   and slim `feed` to `{id, title}` by default. Override with `--raw`,
   `--no-markdown`, `--full-feed`, or `--fields <csv>` (on `entries list`,
@@ -175,7 +177,7 @@ for the complete envelope schema, enum codes, and matching/dedupe rules.
 - **Time filters** (`--after`, `--before`, `--published-after`,
   `--published-before`, `--changed-after`, `--changed-before`) accept
   non-negative Unix seconds or RFC3339 timestamps with an explicit timezone.
-  `entries create --published-at` accepts Unix seconds only.
+  `feeds import-entry --published-at` accepts Unix seconds only.
 - **JSON errors & exit codes**: `--compact` and `--ndjson` imply `--json`.
   JSON errors go to **stdout** as `{"error_message":"..."}`; non-JSON errors go
   to stderr; prompts always go to stderr. Exit codes: `0` success, `1`
@@ -186,8 +188,10 @@ for the complete envelope schema, enum codes, and matching/dedupe rules.
 - **Secret redaction**: all structured output and error messages recursively
   redact (case-insensitive) `password`, `api_key`, `token`, `cookie`,
   `apprise_service_urls`, `webhook_url`, and keys ending in `_token` as
-  `[REDACTED]`. Secrets loaded from files or stdin are registered for redaction
-  for the rest of the invocation. API keys are never written to config files.
+  `[REDACTED]`. Feed objects also redact fetch `username` and userinfo in
+  `proxy_url`; Miniflux account `username` values stay visible. Secrets loaded
+  from files or stdin are registered for redaction for the rest of the
+  invocation. API keys are never written to config files.
 - **Transport hardening**: HTTP redirects are refused and proxy environment
   variables (`HTTP_PROXY`, etc.) are ignored.
 - **Safe defaults on writes**: `entries get --fetch-content` sends
@@ -195,8 +199,8 @@ for the complete envelope schema, enum codes, and matching/dedupe rules.
   `api-keys create --token-file <path>` writes the token to a new `0600` file
   without printing it (refuses to overwrite; removes on failure).
 - **Destructive commands**: `feeds delete`, `categories delete`, `users delete`,
-  and `flush-history` prompt for confirmation. In `--json` mode prompts are
-  disabled, so `--force` is required (exit `2` without it).
+  `api-keys delete`, and `flush-history` prompt for confirmation. In `--json`
+  mode prompts are disabled, so `--force` is required (exit `2` without it).
 - Prefer `MINIFLUX_API_KEY` or `--api-key-file` (and `--password-file`,
   `--cookie-file`, `--content-file`, or stdin `-`) over inline secret flags.
 

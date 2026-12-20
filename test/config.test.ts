@@ -256,11 +256,16 @@ test("saveConfig overwrites an existing file in place", async t => {
   assert.deepEqual(JSON.parse(text), { url: "http://new" });
 });
 
-test("saveConfig does not create parent directories", async t => {
+test("saveConfig creates missing parent directories and normalizes the URL", async t => {
   const dirs = await withDirs(t);
   const file = path.join(dirs.xdg, "no", "such", "dir", "config.json");
-  await assert.rejects(() => saveConfig(file, "http://x"), Error);
-  await assert.rejects(() => stat(file), Error);
+  await saveConfig(file, "http://x/");
+  const text = await readFile(file, "utf8");
+  assert.deepEqual(JSON.parse(text), { url: "http://x" });
+  if (process.platform !== "win32") {
+    const st = await stat(file);
+    assert.equal(st.mode & 0o777, 0o600);
+  }
 });
 
 test("saveConfig is idempotent and byte-stable", async t => {

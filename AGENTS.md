@@ -12,7 +12,10 @@ User-facing installation, positioning, usage, and command reference live in
 `README.md`; keep that file updated for user-visible behavior and keep
 implementation invariants here. Localized GitHub READMEs (`README.es.md`,
 `README.fr.md`, `README.zh-CN.md`, `README.zh-TW.md`) stay aligned with the
-English `README.md`. npm `files` still ships only the English `README.md`.
+English `README.md`. npm `files` ships `dist`, English `README.md`,
+`CHANGELOG.md`, `LICENSE`, and `skills`. Locale `README.*` files stay at the
+repo root for GitHub; `prepack`/`postpack` stash them so npm does not treat
+them as the package README.
 Keep `skills/miniflux-cli/SKILL.md` aligned with the default Agent
 invocation, and ship it as a directory with `references/search.md` (never
 `SKILL.md` alone).
@@ -80,7 +83,8 @@ invocation, and ship it as a directory with `references/search.md` (never
   applies. Table renderers (`emitTable`) format pre-selected display columns;
   never add secret-bearing fields to table rows. When adding secret-bearing
   fields to API output, update `SECRET_KEYS`/`isSecretKey` in `src/redact.ts`
-  and the security notes in `README.md`.
+  (feed objects also redact fetch `username` and `proxy_url` userinfo) and the
+  security notes in `README.md`.
 - Secret file/stdin values must use `readSecretInput` (strips one trailing
   newline) and be registered in the `secrets` list used for error redaction.
   Text inputs use `readTextInput` verbatim. Stdin (`-`) may be consumed once per
@@ -104,8 +108,8 @@ invocation, and ship it as a directory with `references/search.md` (never
   fields. Multi-query server recall and paginated `fetchWindow` tails run at
   bounded concurrency (4) while keeping page/query order. Entry time filters
   accept non-negative Unix seconds or RFC3339 timestamps with an explicit
-  timezone via the shared `timestampParser` (UTC floor seconds; `entries create
-  --published-at` stays Unix seconds only). `auto` mode always tries server
+  timezone via the shared `timestampParser` (UTC floor seconds; `feeds
+  import-entry --published-at` stays Unix seconds only). `auto` mode always tries server
   recall first, including CJK/mixed queries, and applies one strong-hit
   threshold to all scripts: zero local hits (`zero_local_hits`, checked first),
   zero CJK server recall (`cjk_zero_server_recall`), or fewer than
@@ -145,13 +149,14 @@ invocation, and ship it as a directory with `references/search.md` (never
   beyond that while snippets use the full plain text. Named entity decoding is
   case-sensitive and skips UTF-16 surrogate numeric entities.
 - Destructive commands (`feeds delete`, `categories delete`, `users delete`,
-  `flush-history`) prompt for confirmation, except JSON mode requires `--force`
-  and exits `2` without it.
+  `api-keys delete`, `flush-history`) prompt for confirmation, except JSON mode
+  requires `--force` and exits `2` without it.
 - Commander negation options: define the positive option before its `--no-*`
   counterpart so the default stays `undefined`. Reverse order makes Commander
   default the boolean to `true` and changes request payloads.
 - Config precedence is CLI option → environment → config file → default. Config
-  files never store the API key; `config save` writes only `url` with mode `0600`.
+  files never store the API key; `config save` writes only `url` with mode
+  `0600`, creates parent directories, and requires `--url` or `MINIFLUX_URL`.
 
 ## Engineering rules
 
@@ -182,4 +187,5 @@ invocation, and ship it as a directory with `references/search.md` (never
   one release commit, and explicitly push `<release-branch>:main` (plus tag) to
   GitHub.
 - Publish npm only from the same clean tree; `package.json` `files` must stay
-  limited to `dist`, `README.md`, `LICENSE`, and `skills` (never `docs/`).
+  limited to `dist`, `README.md`, `CHANGELOG.md`, `LICENSE`, and `skills`
+  (never `docs/`).

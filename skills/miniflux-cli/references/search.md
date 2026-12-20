@@ -80,8 +80,12 @@ Valid `--fields` values: `id`, `title`, `url`, `author`, `published_at`,
 }
 ```
 
-- `--ndjson` emits one JSON object per line from `results`. Default text mode
-  renders a compact table with strategy and scanned count.
+- `--ndjson` emits one JSON object per line from `results` and omits the
+  envelope. When `coverage.truncated` is true it writes a continuation hint to
+  **stderr** (`--published-before` / `--max-windows`) so stdout stays valid
+  NDJSON. Prefer `--json` for `coverage`. Default text mode renders a compact
+  table with strategy and scanned count, then prints the same continuation
+  hint on stdout when truncated.
 - `strategy`: `"server+rerank"`, `"window-scan"`, or `"server+fallback-scan"`.
 - `total_hits`: pre-dedupe, pre-`--limit` matching candidates in the pool.
 - `duplicates_removed`: present only when `--dedupe-by` is set.

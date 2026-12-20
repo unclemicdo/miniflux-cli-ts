@@ -343,7 +343,7 @@ test("Miniflux CLI real-instance E2E acceptance", { skip: SKIP }, async (t) => {
         // Best-effort cleanup against the disposable test instance.
       }
     };
-    for (const id of createdKeyIds) await cleanupId(["api-keys", "delete", String(id), "--json"]);
+    for (const id of createdKeyIds) await cleanupId(["api-keys", "delete", String(id), "--force", "--json"]);
     for (const id of createdUserIds) await cleanupId(["users", "delete", String(id), "--force", "--json"]);
     for (const id of createdFeedIds) await cleanupId(["feeds", "delete", String(id), "--force", "--json"]);
     for (const id of createdCategoryIds) await cleanupId(["categories", "delete", String(id), "--force", "--json"]);
@@ -1002,6 +1002,7 @@ test("Miniflux CLI real-instance E2E acceptance", { skip: SKIP }, async (t) => {
     "api-keys",
     "delete",
     String(generatedKeyId),
+    "--force",
     "--json",
   ]);
   assert.equal(typeof deletedKey, "object");
@@ -1088,6 +1089,8 @@ test("Miniflux CLI real-instance E2E acceptance", { skip: SKIP }, async (t) => {
   assert.equal(unhealthy.code, 1, describeResult(unhealthy, "unhealthy server"));
   const unhealthyJson = parseJson<Record<string, unknown>>(unhealthy, "unhealthy health");
   assert.equal(unhealthyJson.status, "unhealthy");
+  assert.equal(typeof unhealthyJson.reason, "string");
+  assert.ok(String(unhealthyJson.reason).length > 0);
   t.diagnostic("error paths, redirect refusal, proxy-ignore, redaction passed");
 
   // 13. Destructive commands: force policy, interactive confirmation, flush history
@@ -1096,6 +1099,8 @@ test("Miniflux CLI real-instance E2E acceptance", { skip: SKIP }, async (t) => {
   assert.match(deleteFeedNoForce, /--force/);
   const deleteCatNoForce = await jsonError(["categories", "delete", String(categoryId), "--json"], 2);
   assert.match(deleteCatNoForce, /--force/);
+  const deleteKeyNoForce = await jsonError(["api-keys", "delete", "1", "--json"], 2);
+  assert.match(deleteKeyNoForce, /--force/);
   const flushNoForce = await jsonError(["flush-history", "--json"], 2);
   assert.match(flushNoForce, /--force/);
 

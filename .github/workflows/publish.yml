@@ -14,7 +14,7 @@ jobs:
     needs: compatibility
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v7
@@ -33,4 +33,82 @@ jobs:
           JS
       - run: npm ci
       - run: npm install -g npm@latest
-      - run: npm publish --provenance --access public
+      - name: Assert package contents
+        run: |
+          node --input-type=module <<'JS'
+          import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          import { spawnSync } from "node:child_process";
+
+          const run = (cmd, args) => {
+            const result = spawnSync(cmd, args, { encoding: "utf8" });
+            if (result.status !== 0) {
+              throw new Error(`${cmd} ${args.join(" ")} failed:\n${result.stdout}\n${result.stderr}`);
+            }
+            return result.stdout;
+          };
+
+          const dir = mkdtempSync(join(tmpdir(), "miniflux-cli-publish-"));
+          try {
+            const packOut = run("npm", ["pack", "--pack-destination", dir]).trim();
+            const tgz = join(dir, packOut.split(/\r?\n/).pop().trim());
+            const packed = run("tar", ["-tzf", tgz]).trim().split(/\r?\n/).filter(Boolean);
+            const localeReadmes = packed.filter(
+              (name) => /^package\/README\./i.test(name) && name !== "package/README.md",
+            );
+            if (localeReadmes.length > 0) {
+              throw new Error(`locale README packed: ${localeReadmes.join(", ")}`);
+            }
+            for (const required of [
+              "package/README.md",
+              "package/CHANGELOG.md",
+              "package/LICENSE",
+              "package/package.json",
+              "package/skills/miniflux-cli/SKILL.md",
+              "package/skills/miniflux-cli/references/search.md",
+            ]) {
+              if (!packed.includes(required)) {
+                throw new Error(`missing packed file: ${required}`);
+              }
+            }
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            if (!packed.some((name) => name.startsWith("package/dist/"))) {
+              throw new Error("dist/ missing from pack");
+            }
+            console.log(`Pack OK for ${pkg.name}@${pkg.version} (${packed.length} files)`);
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+          JS
+      - name: Publish to npm
+        run: npm publish --provenance --access public
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from "node:fs";
+          const { version } = JSON.parse(readFileSync("package.json", "utf8"));
+          const changelog = readFileSync("CHANGELOG.md", "utf8");
+          const lines = changelog.split(/\r?\n/);
+          const start = lines.findIndex(
+            (line) => line === `## ${version}` || line.startsWith(`## ${version} `),
+          );
+          if (start === -1) {
+            throw new Error(`CHANGELOG.md has no ${version} section`);
+          }
+          let end = lines.length;
+          for (let i = start + 1; i < lines.length; i++) {
+            if (lines[i].startsWith("## ")) {
+              end = i;
+              break;
+            }
+          }
+          const notes = `${lines.slice(start, end).join("\n").trim()}\n`;
+          writeFileSync("release-notes.md", notes);
+          JS
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file release-notes.md \
+            --verify-tag
