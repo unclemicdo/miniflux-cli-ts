@@ -10,15 +10,25 @@ import path from "node:path";
 import { test } from "node:test";
 
 function run(cmd: string, args: string[]): string {
-  const result = spawnSync(cmd, args, { encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const isWin = process.platform === "win32";
+  const quoteArg = (value: string): string =>
+    isWin && /\s/.test(value) ? `"${value}"` : value;
+  const result = spawnSync(quoteArg(cmd), args.map(quoteArg), {
+    encoding: "utf8",
+    shell: isWin,
+  });
+  assert.equal(
+    result.status,
+    0,
+    result.error?.message || result.stderr || result.stdout,
+  );
   return result.stdout;
 }
 
 test("npm pack ships English README/CHANGELOG and excludes locale READMEs", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "miniflux-cli-pack-"));
   try {
-    run("node", ["scripts/locale-readmes.mjs", "hide"]);
+    run(process.execPath, ["scripts/locale-readmes.mjs", "hide"]);
     try {
       const pack = run("npm", ["pack", "--pack-destination", dir, "--ignore-scripts"]);
       const tarballLine = pack.trim().split(/\r?\n/).pop()?.trim() ?? "";
@@ -37,7 +47,7 @@ test("npm pack ships English README/CHANGELOG and excludes locale READMEs", asyn
       assert.equal(files.some((name) => name.startsWith("package/.gitea/")), false);
       assert.equal(files.some((name) => name.startsWith("package/src/")), false);
     } finally {
-      run("node", ["scripts/locale-readmes.mjs", "restore"]);
+      run(process.execPath, ["scripts/locale-readmes.mjs", "restore"]);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
